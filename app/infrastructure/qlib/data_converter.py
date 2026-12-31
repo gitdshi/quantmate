@@ -272,7 +272,7 @@ def fetch_tushare_daily(
     if not df.empty:
         from app.infrastructure.qlib.extra_features import compute_vwap
 
-        df["vwap"] = compute_vwap(df["amount"], df["vol"])
+        df["vwap"] = compute_vwap(df["amount"], df["volume"])
 
     return _normalize_daily_dataframe(df)
 

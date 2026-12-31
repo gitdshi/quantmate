@@ -50,6 +50,9 @@ class TestFetchTushareDaily:
         mock_conn_ctx.return_value.__enter__ = MagicMock(return_value=conn)
         mock_conn_ctx.return_value.__exit__ = MagicMock(return_value=False)
 
+        # Match the real SQL: `d.vol AS volume` aliases the column before
+        # the DataFrame ever reaches pandas (regression: compute_vwap used
+        # df["vol"] and crashed with KeyError on real data).
         mock_df = pd.DataFrame({
             "ts_code": ["000001.SZ", "000001.SZ"],
             "trade_date": ["20240101", "20240102"],
@@ -57,15 +60,18 @@ class TestFetchTushareDaily:
             "high": [11.0, 11.5],
             "low": [9.5, 10.0],
             "close": [10.5, 11.0],
-            "vol": [100000, 120000],
+            "volume": [100000, 120000],
             "amount": [1050000, 1320000],
-            "adj_factor": [1.0, 1.0],
+            "factor": [1.0, 1.0],
         })
 
         with patch("app.infrastructure.qlib.data_converter.pd.read_sql", return_value=mock_df):
             result = fetch_tushare_daily("2024-01-01", "2024-01-02")
             assert isinstance(result, pd.DataFrame)
             assert len(result) == 2
+            # vwap = 10 * amount / volume (tushare units), computed pre-normalization
+            assert result["vwap"].notna().all()
+            assert result["vwap"].iloc[0] == 10 * 1050000 / 100000
 
 
 class TestFetchAkshareDaily:
