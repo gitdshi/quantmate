@@ -712,6 +712,94 @@ DB_SYSTEM_CONFIG_DEFINITIONS: tuple[SystemConfigDefinition, ...] = (
         default_value="3",
         legacy_env_keys="AUTOPILOT_INIT_BACKTEST_YEARS",
     ),
+    # ── Closed-loop v2 policies (docs/specs/autopilot_closed_loop_v2_specs.md) ──
+    _cfg(
+        "autopilot.required_datasets",
+        category="autopilot",
+        label="Required datasets",
+        description=(
+            "Comma separated source:interface_key list the research loop depends on. "
+            "The data-quality gate only checks these datasets for freshness."
+        ),
+        value_type="string",
+        default_value=(
+            "tushare:stock_daily,tushare:adj_factor,tushare:daily_basic,"
+            "tushare:index_daily,tushare:trade_cal"
+        ),
+        legacy_env_keys="AUTOPILOT_REQUIRED_DATASETS",
+    ),
+    _cfg(
+        "autopilot.data_gate_max_lag_days",
+        category="autopilot",
+        label="Data gate max lag days",
+        description="Allowed trading-day lag between the expected and synced dataset date.",
+        value_type="int",
+        default_value="0",
+        legacy_env_keys="AUTOPILOT_DATA_GATE_MAX_LAG_DAYS",
+    ),
+    _cfg(
+        "autopilot.stale_pending_hours",
+        category="autopilot",
+        label="Stale pending hours",
+        description="Sync rows pending longer than this are ignored by the data-quality gate.",
+        value_type="int",
+        default_value="48",
+        legacy_env_keys="AUTOPILOT_STALE_PENDING_HOURS",
+    ),
+    _cfg(
+        "autopilot.promotion_min_sharpe",
+        category="autopilot",
+        label="Promotion min Sharpe",
+        description="Minimum backtest Sharpe required to promote a strategy to paper trading.",
+        value_type="float",
+        default_value="0.3",
+        legacy_env_keys="AUTOPILOT_PROMOTION_MIN_SHARPE",
+    ),
+    _cfg(
+        "autopilot.promotion_max_drawdown_pct",
+        category="autopilot",
+        label="Promotion max drawdown pct",
+        description="Maximum backtest max drawdown (%) allowed for promotion.",
+        value_type="float",
+        default_value="15.0",
+        legacy_env_keys="AUTOPILOT_PROMOTION_MAX_DRAWDOWN_PCT",
+    ),
+    _cfg(
+        "autopilot.promotion_min_annual_return",
+        category="autopilot",
+        label="Promotion min annual return",
+        description="Minimum backtest annualised return (decimal, e.g. 0.05 = 5%) required for promotion.",
+        value_type="float",
+        default_value="0.0",
+        legacy_env_keys="AUTOPILOT_PROMOTION_MIN_ANNUAL_RETURN",
+    ),
+    _cfg(
+        "autopilot.max_daily_loss_pct",
+        category="autopilot",
+        label="Max daily loss pct",
+        description="Single-day loss (%) that triggers the intraday circuit breaker.",
+        value_type="float",
+        default_value="5.0",
+        legacy_env_keys="AUTOPILOT_MAX_DAILY_LOSS_PCT",
+    ),
+    _cfg(
+        "autopilot.min_observation_days",
+        category="autopilot",
+        label="Min observation days",
+        description="Days a deployment must trade before live performance rules can stop/reduce it.",
+        value_type="int",
+        default_value="5",
+        legacy_env_keys="AUTOPILOT_MIN_OBSERVATION_DAYS",
+    ),
+    _cfg(
+        "autopilot.feedback_max_age_days",
+        category="autopilot",
+        label="Feedback max age days",
+        description="Trading-side factor feedback is consumed by research for this many days.",
+        value_type="int",
+        default_value="30",
+        legacy_env_keys="AUTOPILOT_FEEDBACK_MAX_AGE_DAYS",
+    ),
 )
 
 DB_SYSTEM_CONFIGS_BY_KEY: dict[str, SystemConfigDefinition] = {

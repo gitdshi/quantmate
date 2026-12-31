@@ -56,6 +56,7 @@ from app.api.routes import paper_trading
 from app.api.routes import paper_account
 from app.api.routes import risk
 from app.api.routes import alerts
+from app.api.routes import autopilot as autopilot_routes
 from app.api.routes import reports
 from app.api.routes import broker
 from app.api.routes import system_config
@@ -263,6 +264,7 @@ app.include_router(paper_trading.router, prefix="/api/v1")
 app.include_router(paper_account.router, prefix="/api/v1")
 app.include_router(risk.router, prefix="/api/v1")
 app.include_router(alerts.router, prefix="/api/v1")
+app.include_router(autopilot_routes.router, prefix="/api/v1")
 app.include_router(reports.router, prefix="/api/v1")
 app.include_router(broker.router, prefix="/api/v1")
 app.include_router(system_config.router, prefix="/api/v1")

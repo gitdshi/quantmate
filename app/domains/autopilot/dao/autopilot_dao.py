@@ -299,6 +299,26 @@ class AutopilotDao:
             )
             conn.commit()
 
+    def list_decisions(self, limit: int = 50) -> list[dict[str, Any]]:
+        with connection("quantmate") as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT id, run_id, decision_type, action, subject_type, subject_id,
+                           input_summary, reason, approval_status, created_at
+                    FROM autopilot_decisions
+                    ORDER BY id DESC LIMIT :n
+                    """
+                ),
+                {"n": limit},
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row._mapping)
+            item["input_summary"] = _parse_json(item.get("input_summary"))
+            out.append(item)
+        return out
+
 
 def _parse_json(val: Any) -> Any:
     if val is None:

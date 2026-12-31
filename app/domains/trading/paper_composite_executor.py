@@ -35,6 +35,11 @@ from app.infrastructure.db.connections import connection
 
 logger = logging.getLogger(__name__)
 
+# SPEC-V2-012: a single bad tick / missing quote must not kill a live
+# deployment. Iteration failures are retried; only this many consecutive
+# failures (~15 min at the 30s poll interval) halt the deployment.
+_MAX_CONSECUTIVE_LOOP_FAILURES = 30
+
 
 def _parse_json(value: Any) -> Dict[str, Any]:
     if isinstance(value, dict):
@@ -173,6 +178,7 @@ class PaperCompositeExecutor:
                 trading_components,
             )
 
+            consecutive_failures = 0
             while not stop_event.is_set():
                 today = date.today()
                 if today != current_day:
@@ -181,101 +187,157 @@ class PaperCompositeExecutor:
                     current_day = today
                     history_cache.clear()
 
-                account = acct_svc.get_account(paper_account_id, user_id)
-                if not account:
-                    raise ValueError("Paper account not found")
+                try:
+                    account = acct_svc.get_account(paper_account_id, user_id)
+                    if not account:
+                        raise ValueError("Paper account not found")
 
-                positions, buy_dates = self._load_positions(user_id=user_id, paper_account_id=paper_account_id)
-                market = account.get("market", "CN")
+                    positions, buy_dates = self._load_positions(user_id=user_id, paper_account_id=paper_account_id)
+                    market = account.get("market", "CN")
 
-                active_symbols = list(dict.fromkeys([*all_symbols, *positions.keys()]))
-                day_data: Dict[str, Dict[str, float]] = {}
-                prices: Dict[str, float] = {}
-                prev_close: Dict[str, float] = {}
+                    active_symbols = list(dict.fromkeys([*all_symbols, *positions.keys()]))
+                    day_data: Dict[str, Dict[str, float]] = {}
+                    prices: Dict[str, float] = {}
+                    prev_close: Dict[str, float] = {}
+                    priced_symbols: list[str] = []
+                    missing_symbols: list[str] = []
 
-                for symbol in active_symbols:
-                    quote = quote_svc.get_quote(symbol, market)
-                    vt_value = vt_symbol_map.get(symbol, symbol)
-                    if gateway is not None:
-                        gateway.publish_tick(vt_value, quote)
+                    for symbol in active_symbols:
+                        # SPEC-V2-012: one symbol with a missing quote must not
+                        # crash the whole deployment (e.g. a single stock with
+                        # no realtime tick). Skip the symbol for this cycle.
+                        try:
+                            quote = quote_svc.get_quote(symbol, market)
+                        except Exception:
+                            missing_symbols.append(symbol)
+                            _throttled_warning(
+                                deployment_id,
+                                "[paper-composite] quote fetch failed for %s; skipping this cycle",
+                                symbol,
+                            )
+                            continue
 
-                    last_price = float(quote.get("last_price") or quote.get("price") or quote.get("current") or 0)
-                    previous_close = float(quote.get("prev_close") or quote.get("pre_close") or last_price or 0)
-                    volume = float(quote.get("volume") or 0)
-                    day_data[symbol] = {
-                        "close": last_price,
-                        "prev_close": previous_close,
-                        "volume": volume,
-                    }
-                    prices[symbol] = last_price
-                    prev_close[symbol] = previous_close
+                        if not isinstance(quote, dict):
+                            missing_symbols.append(symbol)
+                            continue
 
-                history_data = self._build_history_data(
-                    active_symbols=active_symbols,
-                    vt_symbol_map=vt_symbol_map,
-                    day_data=day_data,
-                    today=today,
-                    lookback_days=factor_lookback_days,
-                    market_service=market_svc,
-                    history_cache=history_cache,
-                )
+                        vt_value = vt_symbol_map.get(symbol, symbol)
+                        if gateway is not None:
+                            try:
+                                gateway.publish_tick(vt_value, quote)
+                            except Exception:
+                                logger.debug("[paper-composite] publish_tick failed for %s", symbol, exc_info=True)
 
-                orders = orchestrator.run_day(
-                    trading_day=today.isoformat(),
-                    all_symbols=active_symbols,
-                    market_data=day_data,
-                    prices=prices,
-                    cash=float(account.get("balance") or 0),
-                    positions=positions,
-                    history_data=history_data,
-                )
+                        last_price = float(quote.get("last_price") or quote.get("price") or quote.get("current") or 0)
+                        if last_price <= 0:
+                            missing_symbols.append(symbol)
+                            _throttled_warning(
+                                deployment_id,
+                                "[paper-composite] no valid price for %s; skipping this cycle",
+                                symbol,
+                            )
+                            continue
 
-                orders = constraints.apply_t_plus_n(orders, buy_dates, today)
-                orders = constraints.apply_price_limits(orders, prev_close, prices)
-                orders = constraints.apply_lot_size(orders)
-                # Execute sells before buys: freed cash funds the buys in the
-                # same pass (fund freeze is checked against live balance).
-                orders = _prioritize_sells(orders)
+                        previous_close = float(quote.get("prev_close") or quote.get("pre_close") or last_price or 0)
+                        volume = float(quote.get("volume") or 0)
+                        day_data[symbol] = {
+                            "close": last_price,
+                            "prev_close": previous_close,
+                            "volume": volume,
+                        }
+                        prices[symbol] = last_price
+                        prev_close[symbol] = previous_close
+                        priced_symbols.append(symbol)
 
-                for order in orders:
-                    order_key = f"{today.isoformat()}:{order.symbol}:{order.direction}:{order.quantity}:{order.reason}"
-                    if execution_mode == "semi_auto" and order_key in emitted_signal_keys:
-                        continue
+                    if not priced_symbols:
+                        raise RuntimeError("no quotes available for any active symbol")
 
-                    if execution_mode == "semi_auto":
-                        self._write_signal(
-                            user_id=user_id,
-                            paper_account_id=paper_account_id,
-                            deployment_id=deployment_id,
-                            order=order,
-                            reason=f"Composite signal: {strategy_name}; {order.reason}".strip("; "),
-                        )
-                        emitted_signal_keys.add(order_key)
-                        continue
-
-                    self._execute_order(
-                        deployment_id=deployment_id,
-                        paper_account_id=paper_account_id,
-                        user_id=user_id,
-                        composite_strategy_id=composite_strategy_id,
-                        strategy_name=strategy_name,
-                        order=order,
-                        constraints=constraints,
-                        gateway=gateway,
-                        vt_symbol=vt_symbol_map.get(order.symbol, order.symbol),
-                        rejected_keys=rejected_order_keys,
+                    history_data = self._build_history_data(
+                        active_symbols=priced_symbols,
+                        vt_symbol_map=vt_symbol_map,
+                        day_data=day_data,
+                        today=today,
+                        lookback_days=factor_lookback_days,
+                        market_service=market_svc,
+                        history_cache=history_cache,
                     )
 
-                PaperExecutionLedger().write_checkpoint(
-                    deployment_id=deployment_id,
-                    runtime_mode="composite_strategy_bridge",
-                    strategy_kind="portfolio",
-                    checkpoint=_build_runtime_checkpoint(
+                    orders = orchestrator.run_day(
+                        trading_day=today.isoformat(),
+                        all_symbols=priced_symbols,
+                        market_data=day_data,
+                        prices=prices,
+                        cash=float(account.get("balance") or 0),
+                        positions={s: p for s, p in positions.items() if s in prices},
+                        history_data=history_data,
+                    )
+
+                    orders = constraints.apply_t_plus_n(orders, buy_dates, today)
+                    orders = constraints.apply_price_limits(orders, prev_close, prices)
+                    orders = constraints.apply_lot_size(orders)
+                    # Execute sells before buys: freed cash funds the buys in the
+                    # same pass (fund freeze is checked against live balance).
+                    orders = _prioritize_sells(orders)
+
+                    for order in orders:
+                        order_key = f"{today.isoformat()}:{order.symbol}:{order.direction}:{order.quantity}:{order.reason}"
+                        if execution_mode == "semi_auto" and order_key in emitted_signal_keys:
+                            continue
+
+                        if execution_mode == "semi_auto":
+                            self._write_signal(
+                                user_id=user_id,
+                                paper_account_id=paper_account_id,
+                                deployment_id=deployment_id,
+                                order=order,
+                                reason=f"Composite signal: {strategy_name}; {order.reason}".strip("; "),
+                            )
+                            emitted_signal_keys.add(order_key)
+                            continue
+
+                        self._execute_order(
+                            deployment_id=deployment_id,
+                            paper_account_id=paper_account_id,
+                            user_id=user_id,
+                            composite_strategy_id=composite_strategy_id,
+                            strategy_name=strategy_name,
+                            order=order,
+                            constraints=constraints,
+                            gateway=gateway,
+                            vt_symbol=vt_symbol_map.get(order.symbol, order.symbol),
+                            rejected_keys=rejected_order_keys,
+                        )
+
+                    PaperExecutionLedger().write_checkpoint(
                         deployment_id=deployment_id,
-                        vt_symbols=[vt_symbol_map.get(symbol, symbol) for symbol in active_symbols],
-                        gateway=gateway,
-                    ),
-                )
+                        runtime_mode="composite_strategy_bridge",
+                        strategy_kind="portfolio",
+                        checkpoint=_build_runtime_checkpoint(
+                            deployment_id=deployment_id,
+                            vt_symbols=[vt_symbol_map.get(symbol, symbol) for symbol in active_symbols],
+                            gateway=gateway,
+                        ),
+                    )
+                    consecutive_failures = 0
+                except Exception as exc:
+                    # Transient failures (missing quotes, DB hiccups) are retried;
+                    # only a sustained streak halts the deployment (SPEC-V2-012).
+                    consecutive_failures += 1
+                    logger.warning(
+                        "[paper-composite] deployment %d iteration failed (%d/%d): %s",
+                        deployment_id,
+                        consecutive_failures,
+                        _MAX_CONSECUTIVE_LOOP_FAILURES,
+                        exc,
+                    )
+                    if consecutive_failures >= _MAX_CONSECUTIVE_LOOP_FAILURES:
+                        logger.exception(
+                            "[paper-composite] Deployment %d crashed after %d consecutive failures",
+                            deployment_id,
+                            consecutive_failures,
+                        )
+                        crash_error = str(exc)
+                        break
 
                 stop_event.wait(_POLL_INTERVAL)
         except Exception as exc:

@@ -85,6 +85,19 @@ def build_composite_strategy(
             "direction": 1.0,
             "top_n": max(1, policies.top_n_factor),
             "close_on_universe_exit": True,
+            # Persist the exact factor mix so live attribution / feedback can
+            # map back to individual factors (SPEC-V2-003/007).
+            "factors": [
+                {
+                    "name": f.get("name") or f.get("factor_name"),
+                    "expression": _factor_expression(f),
+                    "direction": float(f.get("direction", 1.0) or 1.0),
+                    "weight": float(f.get("weight", 1.0) or 1.0),
+                    "ic_mean": f.get("ic_mean"),
+                    "ic_ir": f.get("ic_ir", f.get("rank_ir")),
+                }
+                for f in selected_factors
+            ],
         },
         parameters={},
     )
@@ -180,17 +193,35 @@ def deploy(
     policies: Policies,
     *,
     source_backtest_job_id: Optional[str] = None,
+    backtest_metrics: Optional[Dict[str, Any]] = None,
+    backtest_expression: Optional[str] = None,
+    deployment_expression: Optional[str] = None,
+    min_overlap_days: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Review then deploy a composite strategy through PaperTradingService."""
+    """Review then deploy a composite strategy through PaperTradingService.
+
+    The review is a real promotion gate (SPEC-V2-002): without backtest
+    evidence that clears the configured Sharpe / drawdown / return thresholds,
+    the strategy is rejected and never reaches paper trading.
+    """
     review = pre_deploy_review(
         {
             "factors": selected_factors,
-            "min_overlap_days": policies.min_overlap_days,
+            "backtest_metrics": backtest_metrics or {},
+            "backtest_expression": backtest_expression,
+            "deployment_expression": deployment_expression,
+            "min_overlap_days": policies.min_overlap_days if min_overlap_days is None else min_overlap_days,
         },
         policies,
     )
     if not review["ok"]:
-        return {"success": False, "error": review["reason"], "risk_summary": review["risk_summary"]}
+        return {
+            "success": False,
+            "error": review["reason"],
+            "approval_status": "rejected",
+            "risk_summary": review["risk_summary"],
+            "composite_strategy_id": composite_strategy_id,
+        }
 
     approval = request_approval({"kinetic": False}, policies)
     if approval != "auto":
@@ -199,6 +230,7 @@ def deploy(
             "success": False,
             "error": "Deployment requires manual approval",
             "approval_status": "pending_approval",
+            "risk_summary": review["risk_summary"],
             "composite_strategy_id": composite_strategy_id,
         }
 
@@ -214,6 +246,8 @@ def deploy(
         strategy_source_type="composite",
         composite_strategy_id=composite_strategy_id,
     )
+    result["risk_summary"] = review["risk_summary"]
+    result["approval_status"] = approval
 
     # SPEC-OPS-010: only archive after a successful deploy so a failed or
     # held deployment keeps its artifacts for inspection.

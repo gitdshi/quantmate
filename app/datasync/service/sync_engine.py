@@ -11,8 +11,10 @@ independently per provider.
 from __future__ import annotations
 
 import logging
+import os
+import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -1269,24 +1271,55 @@ def daily_sync(
     results: dict[str, dict] = {}
     total = len(enabled_items)
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    # SPEC-OPS-011: a single hung HTTP call inside a worker thread used to
+    # block ThreadPoolExecutor.__exit__ forever and froze the whole datasync
+    # daemon for weeks. Bound the wait and never join stuck threads.
+    try:
+        timeout_seconds = int(os.environ.get("DATASYNC_DAILY_TIMEOUT_SECONDS", "14400"))
+    except ValueError:
+        timeout_seconds = 14400
+    deadline = time.monotonic() + max(60, timeout_seconds)
+
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    try:
         futures = {
             executor.submit(_sync_one_item, registry, item, target_date, idx, total): f"{item['source']}/{item['item_key']}"
             for idx, item in enumerate(enabled_items, 1)
         }
-        for future in as_completed(futures):
-            label = futures[future]
-            try:
-                lbl, res = future.result()
-                results[lbl] = res
-            except Exception as e:
-                logger.exception("Unexpected error in sync thread for %s: %s", label, e)
-                results[label] = {"status": "error", "error": str(e)}
-                if not continue_on_error:
-                    # Cancel remaining futures
-                    for f in futures:
-                        f.cancel()
-                    break
+        pending = set(futures)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done, pending = wait(pending, timeout=min(remaining, 5.0), return_when=FIRST_COMPLETED)
+            for future in done:
+                label = futures[future]
+                try:
+                    lbl, res = future.result()
+                    results[lbl] = res
+                except Exception as e:
+                    logger.exception("Unexpected error in sync thread for %s: %s", label, e)
+                    results[label] = {"status": "error", "error": str(e)}
+            if not continue_on_error and len(results) < total and any(
+                r.get("status") == "error" for r in results.values()
+            ):
+                break
+
+        if pending:
+            stuck_labels = sorted(futures[f] for f in pending)
+            logger.error(
+                "Daily sync for %s timed out after %ds with %d interfaces still running: %s",
+                target_date,
+                timeout_seconds,
+                len(pending),
+                ", ".join(stuck_labels[:20]),
+            )
+            for f in pending:
+                label = futures[f]
+                results.setdefault(label, {"status": "error", "error": f"timed out after {timeout_seconds}s"})
+    finally:
+        # wait=False: abandoned worker threads must not block the daemon.
+        executor.shutdown(wait=False, cancel_futures=True)
 
     logger.info("=" * 80)
     logger.info("Daily sync finished for %s", target_date)

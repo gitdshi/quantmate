@@ -28,6 +28,12 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from app.domains.autopilot.alerts import emit_autopilot_alert
+from app.domains.autopilot.attribution import (
+    deployment_analytics,
+    deployment_factors,
+    get_active_deployment,
+    recent_factor_feedback,
+)
 from app.domains.autopilot.dao.autopilot_dao import AutopilotDao
 from app.domains.autopilot.decision_engine import evaluate_performance, select_factors
 from app.domains.autopilot.deploy_bridge import (
@@ -35,7 +41,12 @@ from app.domains.autopilot.deploy_bridge import (
     build_combined_expression,
     deploy,
 )
-from app.domains.autopilot.guardrails import data_quality_gate, is_kill_switch_active
+from app.domains.autopilot.guardrails import (
+    data_quality_gate,
+    expected_data_date,
+    intraday_circuit_breaker,
+    is_kill_switch_active,
+)
 from app.domains.autopilot.policies import Policies
 from app.domains.autopilot.resolvers import (
     get_paper_account,
@@ -54,7 +65,7 @@ from app.domains.autopilot.state import (
     RunStatus,
     Stage,
     StageStatus,
-    previous_stage,
+    stage_dependencies,
 )
 from app.infrastructure.db.connections import connection
 from sqlalchemy import text
@@ -65,13 +76,9 @@ _POLL_INTERVAL_SECONDS = 10
 _JOB_TIMEOUT_SECONDS = 1800
 
 # Research stages that must pass the data-quality gate before running.
-_DATA_GATE_STAGES: frozenset[Stage] = frozenset(
-    {
-        Stage.FACTOR_MINING,
-        Stage.FACTOR_BACKTEST,
-        Stage.FACTOR_SELECTION,
-    }
-)
+# Only the first research stage is gated: R2/R3 depend on R1 and re-checking
+# the same data adds no safety (SPEC-V2-001).
+_DATA_GATE_STAGES: frozenset[Stage] = frozenset({Stage.FACTOR_MINING})
 
 # Failed-stage retry backoff (SPEC-OPS-002): base seconds multiplied by
 # attempt count, capped. Computed from the stage's last ended_at.
@@ -227,11 +234,16 @@ class AutopilotOrchestrator:
                 if not self._should_retry_failed(current, policies, stage, run_id):
                     continue
 
-            prev = previous_stage(stage)
-            if prev:
-                prev_row = self.dao.get_stage(run_id, prev.value)
-                if not prev_row or prev_row["status"] != StageStatus.SUCCESS.value:
-                    continue  # wait for dependency
+            # SPEC-V2-006: dependency graph — the trading loop must keep its own
+            # rhythm even when the research loop was blocked for the day.
+            blocked = False
+            for dep in stage_dependencies(stage):
+                dep_row = self.dao.get_stage(run_id, dep.value)
+                if not dep_row or dep_row["status"] != StageStatus.SUCCESS.value:
+                    blocked = True
+                    break
+            if blocked:
+                continue  # wait for dependency
 
             self._execute_stage(run_id, stage, policies, wait_for_data=True)
 
@@ -354,14 +366,67 @@ class AutopilotOrchestrator:
         return handlers[stage](run_id, policies)
 
     def _run_qlib_ingest(self, run_id: str, policies: Policies) -> dict[str, Any]:
+        """D2: verify Qlib binary data covers the last completed trading day.
+
+        If stale, rebuild it from tushare (bounded 2-year window) and verify
+        again. A silent "data exists" check let Qlib sit 5 months behind while
+        the research loop kept backtesting the same static snapshot
+        (SPEC-V2-008).
+        """
+        from app.infrastructure.qlib.data_converter import convert_to_qlib_format
         from app.infrastructure.qlib.qlib_config import get_qlib_data_range
 
-        data_range = get_qlib_data_range()
-        if not data_range:
+        expected = expected_data_date(business_date_cn())
+        current = self._qlib_calendar_range() or get_qlib_data_range()
+        if current and str(current[1]) >= expected.isoformat():
+            return {"data_range": [str(current[0]), str(current[1])], "expected": expected.isoformat(), "converted": False}
+
+        start = expected - timedelta(days=730)
+        logger.info(
+            "[autopilot %s] Qlib data stale (range=%s expected=%s); converting %s..%s",
+            run_id,
+            current,
+            expected,
+            start,
+            expected,
+        )
+        summary = convert_to_qlib_format(start_date=start, end_date=expected, use_akshare_supplement=False)
+        after = self._qlib_calendar_range() or get_qlib_data_range()
+        if not after or str(after[1]) < expected.isoformat():
             raise RuntimeError(
-                "Qlib data not populated; run data conversion (qlib ingest) first"
+                f"Qlib conversion finished but data range {after} is still behind expected {expected}"
             )
-        return {"data_range": list(data_range), "note": "Qlib data available"}
+        return {
+            "data_range": [str(after[0]), str(after[1])],
+            "expected": expected.isoformat(),
+            "converted": True,
+            "conversion": summary,
+        }
+
+    def _qlib_calendar_range(self) -> Optional[tuple[str, str]]:
+        """Read the Qlib day calendar straight from disk (bypasses any cached D.calendar)."""
+        from pathlib import Path
+
+        from app.infrastructure.qlib.qlib_config import QLIB_DATA_DIR
+
+        cal_file = Path(QLIB_DATA_DIR) / "calendars" / "day.txt"
+        if not cal_file.exists():
+            return None
+        try:
+            lines = [ln.strip() for ln in cal_file.read_text().splitlines() if ln.strip()]
+            if not lines:
+                return None
+
+            def _parse(text: str) -> datetime:
+                if text.isdigit():
+                    return datetime.fromtimestamp(int(text))
+                return datetime.fromisoformat(text[:10])
+
+            first, last = _parse(lines[0]), _parse(lines[-1])
+            return first.strftime("%Y-%m-%d"), last.strftime("%Y-%m-%d")
+        except Exception:
+            logger.debug("[autopilot] failed to read qlib calendar", exc_info=True)
+            return None
 
     def _run_factor_mining(self, run_id: str, policies: Policies) -> dict[str, Any]:
         from app.worker.service.factor_tasks import enqueue_factor_pipeline
@@ -397,7 +462,24 @@ class AutopilotOrchestrator:
         if not candidates:
             raise RuntimeError("No candidate factors found; run factor mining first")
 
-        expression, factors = self._candidate_expression(candidates, policies.top_n_factor)
+        # Backtest exactly the portfolio that selection would deploy: same
+        # factor set, same directions, same weights (SPEC-V2-009). Without
+        # this, r2 backtested a 10-factor equal-weight mix while r4 deployed a
+        # 6-factor re-weighted one — the evidence did not describe the product.
+        excluded = recent_factor_feedback(policies)
+        selection = select_factors(
+            candidates,
+            policies,
+            previous_factors=self._previous_selected_factors(),
+            excluded_factors=excluded,
+        )
+        factors = selection["factors"]
+        if not factors:
+            raise RuntimeError(
+                f"No factors passed selection ({len(selection['rejected'])} rejected); nothing to backtest"
+            )
+
+        expression = build_combined_expression(factors)
         start_date, end_date = self._research_window(policies)
 
         request_payload: dict[str, Any] = {
@@ -432,7 +514,11 @@ class AutopilotOrchestrator:
 
         result["job_id"] = job_id
         result["candidate_factors"] = [f["name"] for f in factors]
+        result["selected_factors"] = factors
+        result["selection_rejected"] = selection["rejected"]
+        result["selection_excluded"] = excluded
         result["expression"] = expression
+        result["research_window"] = [start_date, end_date]
         return result
 
     def _run_factor_selection(self, run_id: str, policies: Policies) -> dict[str, Any]:
@@ -441,8 +527,24 @@ class AutopilotOrchestrator:
         if not candidates:
             raise RuntimeError("No candidate factors found; run factor mining first")
 
+        # Reuse the exact selection that r2 backtested (so the deployed mix is
+        # the backtested mix). Only recompute when r2 is unavailable.
+        backtest = self.dao.get_stage_result(run_id, Stage.FACTOR_BACKTEST.value) or {}
         previous_names = self._previous_selected_factors()
-        result = select_factors(candidates, policies, previous_factors=previous_names)
+        excluded = recent_factor_feedback(policies)
+        if backtest.get("selected_factors"):
+            factors = backtest["selected_factors"]
+            rejected = backtest.get("selection_rejected") or []
+            selection_source = "reused_from_backtest"
+        else:
+            result = select_factors(
+                candidates,
+                policies,
+                previous_factors=previous_names,
+                excluded_factors=excluded,
+            )
+            factors, rejected = result["factors"], result["rejected"]
+            selection_source = "computed"
 
         self.dao.record_decision(
             run_id,
@@ -450,12 +552,20 @@ class AutopilotOrchestrator:
             action="select",
             subject_type="factor",
             input_summary={
-                "selected": [f["name"] for f in result["factors"]],
-                "rejected_count": len(result["rejected"]),
+                "selected": [f["name"] for f in factors],
+                "rejected_count": len(rejected),
+                "live_feedback_excluded": excluded,
+                "source": selection_source,
+                "thresholds": {
+                    "ic_threshold": policies.ic_threshold,
+                    "ir_threshold": policies.ir_threshold,
+                    "turnover_cap": policies.turnover_cap,
+                    "top_n_factor": policies.top_n_factor,
+                },
             },
-            reason=f"selected {len(result['factors'])} factors from {len(candidates)} candidates",
+            reason=f"selected {len(factors)} factors from {len(candidates)} candidates",
         )
-        return result
+        return {"factors": factors, "rejected": rejected, "excluded": excluded}
 
     def _run_strategy_deploy(self, run_id: str, policies: Policies) -> dict[str, Any]:
         selection = self.dao.get_stage_result(run_id, Stage.FACTOR_SELECTION.value) or {}
@@ -466,10 +576,55 @@ class AutopilotOrchestrator:
         user_id = resolve_user_id(policies)
         account_id = resolve_paper_account(user_id, policies)
 
-        universe_symbols = self._resolve_universe(policies, business_date_cn())
-
         backtest = self.dao.get_stage_result(run_id, Stage.FACTOR_BACKTEST.value) or {}
+        metrics = backtest.get("metrics") or {}
+        backtest_expression = backtest.get("expression") or ""
+        deployment_expression = build_combined_expression(factors)
+
+        # No-churn rule (SPEC-V2-010): if the exact same factor mix is already
+        # live on the autopilot account, keep it instead of redeploying daily
+        # (which used to supersede the deployment and reset its evaluation
+        # window every single day).
+        active = get_active_deployment(account_id, user_id)
+        if active:
+            active_factors = deployment_factors(active)
+            active_expression = build_combined_expression(active_factors) if active_factors else ""
+            if active_expression and active_expression == deployment_expression:
+                self.dao.record_decision(
+                    run_id,
+                    decision_type="deploy",
+                    action="hold",
+                    subject_type="deployment",
+                    subject_id=str(active["id"]),
+                    input_summary={
+                        "reused_deployment_id": active["id"],
+                        "composite_strategy_id": active.get("composite_strategy_id"),
+                        "paper_account_id": account_id,
+                        "factors": [f["name"] for f in factors],
+                    },
+                    reason="unchanged factor mix already deployed; keeping the running deployment",
+                )
+                return {
+                    "composite_strategy_id": active.get("composite_strategy_id"),
+                    "deployment": {
+                        "success": True,
+                        "reused": True,
+                        "deployment_id": active["id"],
+                    },
+                }
+
+        universe_symbols = self._resolve_universe(policies, business_date_cn())
         composite = build_composite_strategy(user_id, factors, universe_symbols, policies)
+
+        overlap_days = 0
+        window = backtest.get("research_window") or []
+        if len(window) == 2:
+            try:
+                overlap_days = (
+                    datetime.fromisoformat(str(window[1])) - datetime.fromisoformat(str(window[0]))
+                ).days
+            except (TypeError, ValueError):
+                overlap_days = 0
 
         deployment = deploy(
             user_id=user_id,
@@ -478,33 +633,49 @@ class AutopilotOrchestrator:
             selected_factors=factors,
             policies=policies,
             source_backtest_job_id=backtest.get("job_id"),
+            backtest_metrics=metrics,
+            backtest_expression=backtest_expression,
+            deployment_expression=deployment_expression,
+            min_overlap_days=overlap_days,
         )
 
         approval = deployment.get("approval_status", "auto")
+        success = bool(deployment.get("success"))
+        if success:
+            action = "deploy"
+        elif approval == "rejected":
+            action = "reject"
+        else:
+            action = "hold"
+
         self.dao.record_decision(
             run_id,
             decision_type="deploy",
-            action="deploy" if deployment.get("success") else "hold",
+            action=action,
             subject_type="composite_strategy",
             subject_id=str(composite["id"]),
             input_summary={
                 "composite_strategy_id": composite["id"],
                 "paper_account_id": account_id,
                 "factors": [f["name"] for f in factors],
+                "weights": {f["name"]: f.get("weight") for f in factors},
+                "backtest_metrics": metrics,
+                "backtest_expression": backtest_expression[:500],
+                "risk_summary": deployment.get("risk_summary") or {},
+                "research_window": window,
             },
             reason=deployment.get("error")
             or f"deployed (deployment_id={deployment.get('deployment_id')})",
             approval_status=approval,
         )
-        if not deployment.get("success"):
-            # Deployment was soft-blocked (review rejection or pending
-            # approval). The stage still reports success, so make the block
-            # visible through an alert (SPEC-OPS-005).
+        if not success:
+            # Rejected by the promotion gate or held for approval — surface via
+            # alert (negative results are recorded decisions too, SPEC-V2-002).
             emit_autopilot_alert(
-                f"deploy held (run {run_id}): {deployment.get('error')} "
+                f"deploy {action} (run {run_id}): {deployment.get('error')} "
                 f"[approval={approval}, composite={composite['id']}]",
                 level="warning",
-                dedupe_key=f"deploy-held:{run_id}",
+                dedupe_key=f"deploy-{action}:{run_id}",
             )
         return {"composite_strategy_id": composite["id"], "deployment": deployment}
 
@@ -532,32 +703,31 @@ class AutopilotOrchestrator:
         return PaperSettlementService().settle_all(business_date_cn())
 
     def _run_analysis(self, run_id: str, policies: Policies) -> dict[str, Any]:
-        from app.domains.trading.paper_analytics_service import PaperAnalyticsService
-
+        """E2: deployment-scoped performance analytics (SPEC-V2-003)."""
         user_id = resolve_user_id(policies)
         account_id = resolve_paper_account(user_id, policies)
-        analytics = PaperAnalyticsService().get_analytics(account_id, user_id)
-        return {"analytics": analytics}
+        analytics = deployment_analytics(user_id, account_id)
+        return {"analytics": analytics, "account_id": account_id}
 
     def _run_strategy_adjust(self, run_id: str, policies: Policies) -> dict[str, Any]:
-        from app.domains.autopilot.guardrails import intraday_circuit_breaker
-
         analysis_result = self.dao.get_stage_result(run_id, Stage.ANALYSIS.value) or {}
-        analytics = analysis_result.get("analytics", analysis_result)
+        analytics = analysis_result.get("analytics", analysis_result) or {}
+        deployment_id = analytics.get("deployment_id")
 
-        history = self._load_performance_history(policies)
+        history = self._load_performance_history(policies, deployment_id=deployment_id)
         action = evaluate_performance(analytics, policies, history=history)
 
         # Wire the intraday circuit breaker so an equity drawdown / single-day
         # loss forces a stop even when the rolling performance rules would not
         # (SPEC-OPS-009).
-        if action["action"] != "stop":
+        if action["action"] != "stop" and analytics.get("status") == "ok":
             breaker = intraday_circuit_breaker(analytics, policies)
             if breaker.get("stop"):
                 action = {
                     "action": "stop",
-                    "reason": f"intraday circuit breaker triggered: {analytics}",
+                    "reason": f"intraday circuit breaker triggered: {breaker.get('reason')}",
                     "feedback": action.get("feedback", []),
+                    "thresholds": action.get("thresholds", {}),
                 }
 
         executed: dict[str, Any] = {"executed": False, "detail": None}
@@ -565,24 +735,34 @@ class AutopilotOrchestrator:
             try:
                 user_id = resolve_user_id(policies)
                 account_id = resolve_paper_account(user_id, policies)
-                executed = self._execute_stop_decision(user_id, account_id)
+                executed = self._execute_stop_decision(user_id, account_id, deployment_id=deployment_id)
             except Exception as exc:
                 logger.exception("[autopilot %s] failed to execute stop decision", run_id)
                 executed = {"executed": False, "detail": f"execution failed: {exc}"}
         elif action["action"] == "reduce":
             executed = {
                 "executed": False,
-                "detail": "reduce deferred to research feedback (no after-hours execution path)",
+                "detail": "reduce -> factor feedback recorded for the next research cycle",
             }
 
+        feedback = action.get("feedback") or []
         self.dao.record_decision(
             run_id,
             decision_type="adjust",
             action=action["action"],
-            subject_type="deployment",
+            subject_type="deployment" if deployment_id else None,
+            subject_id=str(deployment_id) if deployment_id else None,
             input_summary={
+                "deployment_id": deployment_id,
                 "sharpe_ratio": analytics.get("sharpe_ratio"),
                 "max_drawdown_pct": analytics.get("max_drawdown_pct"),
+                "daily_return_pct": analytics.get("daily_return_pct"),
+                "total_return_pct": analytics.get("total_return_pct"),
+                "days_observed": analytics.get("days_observed"),
+                # Structured feedback persisted so research excludes these
+                # factors on the next cycle (SPEC-V2-007).
+                "feedback": feedback,
+                "thresholds": action.get("thresholds", {}),
                 "executed": executed.get("executed"),
                 "execution_detail": executed.get("detail"),
             },
@@ -594,15 +774,30 @@ class AutopilotOrchestrator:
                 f"[detail={executed.get('detail')}]",
                 dedupe_key=f"stop-decision:{run_id}",
             )
+        elif action["action"] == "reduce":
+            emit_autopilot_alert(
+                f"reduce decision (run {run_id}): {action['reason']} "
+                f"[feedback={[f.get('factor') for f in feedback]}]",
+                level="warning",
+                dedupe_key=f"reduce-decision:{run_id}",
+            )
         return {**action, "execution": executed}
 
-    def _execute_stop_decision(self, user_id: int, account_id: int) -> dict[str, Any]:
-        """Stop every running deployment on the autopilot paper account.
+    def _execute_stop_decision(
+        self, user_id: int, account_id: int, deployment_id: Optional[int] = None
+    ) -> dict[str, Any]:
+        """Stop the offending deployment (or every running deployment on the account).
 
         Positions are kept (no forced liquidation); the deployments stop
         producing new orders. The next research cycle redeploys fresh.
         """
         from sqlalchemy import text as _text
+
+        where = "paper_account_id = :paid AND user_id = :uid AND COALESCE(desired_status, status, '') = 'running'"
+        params: dict[str, Any] = {"paid": account_id, "uid": user_id}
+        if deployment_id:
+            where += " AND id = :did"
+            params["did"] = deployment_id
 
         with connection("quantmate") as conn:
             stopped_ids = [
@@ -610,10 +805,9 @@ class AutopilotOrchestrator:
                 for r in conn.execute(
                     _text(
                         "SELECT id FROM paper_deployments "
-                        "WHERE paper_account_id = :paid AND user_id = :uid "
-                        "AND COALESCE(desired_status, status, '') = 'running'"
+                        "WHERE COALESCE(desired_status, status, '') = 'running' AND " + where
                     ),
-                    {"paid": account_id, "uid": user_id},
+                    params,
                 ).fetchall()
             ]
             if stopped_ids:
@@ -624,10 +818,9 @@ class AutopilotOrchestrator:
                         "    runtime_status = CASE WHEN runtime_status IN ('stopped', 'error') "
                         "        THEN runtime_status ELSE 'stopping' END, "
                         "    stopped_at = COALESCE(stopped_at, NOW()) "
-                        "WHERE paper_account_id = :paid AND user_id = :uid "
-                        "AND COALESCE(desired_status, status, '') = 'running'"
+                        "WHERE COALESCE(desired_status, status, '') = 'running' AND " + where
                     ),
-                    {"paid": account_id, "uid": user_id},
+                    params,
                 )
                 conn.commit()
 
@@ -635,8 +828,8 @@ class AutopilotOrchestrator:
             try:
                 from app.domains.trading.paper_runtime_daemon import _publish_deployment_change
 
-                for deployment_id in stopped_ids:
-                    _publish_deployment_change("stopped", deployment_id)
+                for did in stopped_ids:
+                    _publish_deployment_change("stopped", did)
             except Exception:
                 logger.debug("[autopilot] failed to publish stop notifications", exc_info=True)
 
@@ -779,7 +972,8 @@ class AutopilotOrchestrator:
         except Exception:
             return []
 
-    def _load_performance_history(self, policies: Policies) -> list[dict[str, Any]]:
+    def _load_performance_history(self, policies: Policies, deployment_id: Any = None) -> list[dict[str, Any]]:
+        """Previous E2 analytics snapshots for the same deployment (SPEC-V2-003)."""
         with connection("quantmate") as conn:
             rows = conn.execute(
                 text(
@@ -795,6 +989,10 @@ class AutopilotOrchestrator:
                     continue
                 result = json.loads(row[0])
                 analytics = result.get("analytics", result)
+                if deployment_id is not None and analytics.get("deployment_id") != deployment_id:
+                    continue
+                if analytics.get("status") not in (None, "ok"):
+                    continue
                 history.append(analytics)
             except Exception:
                 continue
@@ -834,12 +1032,52 @@ class AutopilotOrchestrator:
         runs = self.dao.list_runs(limit=10)
         business_date = business_date_cn()
         run = self.dao.get_run_for_date(business_date)
+        stages = self.dao.list_stages(run["run_id"]) if run else []
+        try:
+            gate = data_quality_gate(business_date, policies)
+        except Exception as exc:  # status endpoint must not fail on gate errors
+            gate = {"ok": False, "reason": f"gate error: {exc}"}
+
+        deployment = None
+        account_id: Optional[int] = None
+        try:
+            user_id = resolve_user_id(policies)
+            account_id = resolve_paper_account(user_id, policies)
+            active = get_active_deployment(account_id, user_id)
+            if active:
+                deployment = {
+                    "id": active["id"],
+                    "composite_strategy_id": active.get("composite_strategy_id"),
+                    "strategy_name": active.get("strategy_name"),
+                    "status": active.get("status"),
+                    "runtime_status": active.get("runtime_status"),
+                    "created_at": str(active.get("created_at")) if active.get("created_at") else None,
+                    "factors": [
+                        f.get("name") for f in deployment_factors(active) if f.get("name")
+                    ],
+                }
+        except Exception as exc:
+            logger.debug("[autopilot] status report deployment lookup failed: %s", exc)
+
         return {
             "enabled": policies.enabled,
             "kill_switch": policies.kill_switch,
             "business_date": business_date.isoformat(),
             "current_run": run,
+            "current_stages": stages,
             "recent_runs": runs,
+            "data_gate": gate,
+            "paper_account_id": account_id,
+            "active_deployment": deployment,
+            "recent_decisions": self.dao.list_decisions(limit=10),
+            "policies": {
+                "promotion_min_sharpe": policies.promotion_min_sharpe,
+                "promotion_max_drawdown_pct": policies.promotion_max_drawdown_pct,
+                "max_drawdown_stop_pct": policies.max_drawdown_stop_pct,
+                "max_daily_loss_pct": policies.max_daily_loss_pct,
+                "min_observation_days": policies.min_observation_days,
+                "required_datasets": policies.required_datasets,
+            },
         }
 
 
