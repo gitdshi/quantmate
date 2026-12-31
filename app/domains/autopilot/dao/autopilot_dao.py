@@ -291,6 +291,18 @@ class AutopilotDao:
             conn.commit()
             return int(result.lastrowid)
 
+    def has_decision_since(self, decision_type: str, action: str, since: datetime) -> bool:
+        """True when a matching decision exists at/after ``since`` (throttling)."""
+        with connection("quantmate") as conn:
+            row = conn.execute(
+                text(
+                    "SELECT 1 FROM autopilot_decisions "
+                    "WHERE decision_type = :dt AND action = :a AND created_at >= :since LIMIT 1"
+                ),
+                {"dt": decision_type, "a": action, "since": since},
+            ).fetchone()
+        return row is not None
+
     def update_approval_status(self, decision_id: int, approval_status: str) -> None:
         with connection("quantmate") as conn:
             conn.execute(

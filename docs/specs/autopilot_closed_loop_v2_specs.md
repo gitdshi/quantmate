@@ -221,10 +221,12 @@ v1 闭环在 staging 运行 130 天的实测结论：
 - [ ] 被 `eliminate` 的因子在下一轮选择中被剔除
 - [ ] 上线策略成本后年化超额 > 5%、Sharpe > 1、回撤 < 15%、日换手 < 30%
 
-## 8. 后续路线（P2，尚未实现）
+## 8. 后续路线（P2）
 
-- 常青因子池与生命周期（candidate → probation → production → retired）。
-- RD-Agent 周频候选生成（`source=rdagent`）与 Alpha158 并存。
-- 滚动样本外回测与影子期（shadow）并行验证后才能晋升。
-- 多策略资金分配（core/satellite）与市场状态（regime）风险预算。
-- 实验台账：假设 → 数据版本 → 回测 → 影子 → 实盘结论。
+已实施（2026-12-31），详见 `autopilot_closed_loop_v3_p2_specs.md`：
+
+- 常青因子池与生命周期（candidate → probation → production → retired）— SPEC-V3-001。
+- RD-Agent 周频候选生成（`source=rdagent`）与 Alpha158 并存 — SPEC-V3-005。
+- 滚动样本外回测与影子期（shadow）并行验证后才能晋升 — SPEC-V3-002。
+- 多策略资金分配（core/satellite）与市场状态（regime）风险预算 — SPEC-V3-003。
+- 实验台账：假设 → 数据版本 → 回测 → 影子 → 实盘结论 — SPEC-V3-004。

@@ -72,6 +72,18 @@ class Policies:
     min_observation_days: int
     feedback_max_age_days: int
 
+    # P2 / closed-loop v3 (SPEC-V3-001..004)
+    factor_pool_enabled: bool = True
+    promotion_require_oos: bool = True
+    oos_folds: int = 3
+    promotion_min_oos_ic: float = 0.02
+    promotion_min_oos_consistency: float = 0.6
+    shadow_enabled: bool = True
+    shadow_min_days: int = 5
+    rdagent_weekly_enabled: bool = False
+    rdagent_weekday: int = 0
+    rdagent_max_iterations: int = 3
+
     @classmethod
     def load(cls) -> "Policies":
         return cls(
@@ -138,6 +150,56 @@ class Policies:
                 env_keys="AUTOPILOT_FEEDBACK_MAX_AGE_DAYS",
                 db_key=f"{_DB_KEY_PREFIX}.feedback_max_age_days",
                 default=30,
+            ),
+            factor_pool_enabled=get_runtime_bool(
+                env_keys="AUTOPILOT_FACTOR_POOL_ENABLED",
+                db_key=f"{_DB_KEY_PREFIX}.factor_pool_enabled",
+                default=True,
+            ),
+            promotion_require_oos=get_runtime_bool(
+                env_keys="AUTOPILOT_PROMOTION_REQUIRE_OOS",
+                db_key=f"{_DB_KEY_PREFIX}.promotion_require_oos",
+                default=True,
+            ),
+            oos_folds=get_runtime_int(
+                env_keys="AUTOPILOT_OOS_FOLDS",
+                db_key=f"{_DB_KEY_PREFIX}.oos_folds",
+                default=3,
+            ),
+            promotion_min_oos_ic=get_runtime_float(
+                env_keys="AUTOPILOT_PROMOTION_MIN_OOS_IC",
+                db_key=f"{_DB_KEY_PREFIX}.promotion_min_oos_ic",
+                default=0.02,
+            ),
+            promotion_min_oos_consistency=get_runtime_float(
+                env_keys="AUTOPILOT_PROMOTION_MIN_OOS_CONSISTENCY",
+                db_key=f"{_DB_KEY_PREFIX}.promotion_min_oos_consistency",
+                default=0.6,
+            ),
+            shadow_enabled=get_runtime_bool(
+                env_keys="AUTOPILOT_SHADOW_ENABLED",
+                db_key=f"{_DB_KEY_PREFIX}.shadow_enabled",
+                default=True,
+            ),
+            shadow_min_days=get_runtime_int(
+                env_keys="AUTOPILOT_SHADOW_MIN_DAYS",
+                db_key=f"{_DB_KEY_PREFIX}.shadow_min_days",
+                default=5,
+            ),
+            rdagent_weekly_enabled=get_runtime_bool(
+                env_keys="AUTOPILOT_RDAGENT_WEEKLY_ENABLED",
+                db_key=f"{_DB_KEY_PREFIX}.rdagent_weekly_enabled",
+                default=False,
+            ),
+            rdagent_weekday=get_runtime_int(
+                env_keys="AUTOPILOT_RDAGENT_WEEKDAY",
+                db_key=f"{_DB_KEY_PREFIX}.rdagent_weekday",
+                default=0,
+            ),
+            rdagent_max_iterations=get_runtime_int(
+                env_keys="AUTOPILOT_RDAGENT_MAX_ITERATIONS",
+                db_key=f"{_DB_KEY_PREFIX}.rdagent_max_iterations",
+                default=3,
             ),
         )
 

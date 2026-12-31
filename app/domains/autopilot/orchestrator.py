@@ -27,6 +27,9 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
+from app.domains.autopilot import allocation as allocation_mod
+from app.domains.autopilot import experiment_ledger, factor_pool
+from app.domains.autopilot import validation as validation_mod
 from app.domains.autopilot.alerts import emit_autopilot_alert
 from app.domains.autopilot.attribution import (
     deployment_analytics,
@@ -46,6 +49,7 @@ from app.domains.autopilot.guardrails import (
     expected_data_date,
     intraday_circuit_breaker,
     is_kill_switch_active,
+    pre_deploy_review,
 )
 from app.domains.autopilot.policies import Policies
 from app.domains.autopilot.resolvers import (
@@ -434,9 +438,26 @@ class AutopilotOrchestrator:
         user_id = resolve_user_id(policies)
         start_date, end_date = self._research_window(policies)
 
+        # P2 (SPEC-V3-005): weekly RD-Agent candidate generation coexists with
+        # the daily Alpha158 pipeline. The trigger is recorded as a decision so
+        # it fires at most once per 7 days; if RD-Agent has already discovered
+        # factors, the pipeline screens those instead of Alpha158.
+        source, rdagent_info = self._choose_mining_source(run_id, policies)
+        mining_decision_id = self.dao.record_decision(
+            run_id,
+            decision_type="factor_mining",
+            action="run",
+            subject_type="factor_source",
+            input_summary={"source": source, "rdagent": rdagent_info, "research_window": [start_date, end_date]},
+            reason=f"factor mining source={source}"
+            + (" (weekly rdagent triggered)" if rdagent_info.get("triggered") else ""),
+        )
+        if mining_decision_id is not None:
+            rdagent_info["decision_id"] = mining_decision_id
+
         job_id = enqueue_factor_pipeline(
             user_id=user_id,
-            source="alpha158",
+            source=source,
             universe=policies.universe,
             start_date=start_date,
             end_date=end_date,
@@ -454,7 +475,69 @@ class AutopilotOrchestrator:
 
         result["job_id"] = job_id
         result["user_id"] = user_id
+        result["source"] = source
+        result["rdagent"] = rdagent_info
         return result
+
+    def _choose_mining_source(self, run_id: str, policies: Policies) -> tuple[str, dict[str, Any]]:
+        """Pick this run's factor source and trigger weekly RD-Agent if due."""
+        info: dict[str, Any] = {"triggered": False, "run_id": None, "enabled": bool(policies.rdagent_weekly_enabled)}
+        if not policies.rdagent_weekly_enabled:
+            return "alpha158", info
+
+        today = business_date_cn()
+        if today.weekday() != int(policies.rdagent_weekday or 0):
+            return ("rdagent" if self._rdagent_candidates_available() else "alpha158"), info
+
+        since = datetime.utcnow() - timedelta(days=7)
+        if not self.dao.has_decision_since("factor_mining", "rdagent_trigger", since):
+            try:
+                from app.domains.factors.rdagent_service import RDAgentMiningConfig, RDAgentService
+
+                start_date, end_date = self._research_window(policies)
+                cfg = RDAgentMiningConfig(
+                    max_iterations=max(1, int(policies.rdagent_max_iterations or 1)),
+                    universe=policies.universe,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                started = RDAgentService().start_mining(resolve_user_id(policies), cfg)
+                info.update({"triggered": True, "run_id": started.get("run_id")})
+            except Exception as exc:
+                logger.warning("[autopilot %s] rdagent trigger failed: %s", run_id, exc)
+                info["trigger_error"] = str(exc)[:200]
+            try:
+                self.dao.record_decision(
+                    run_id,
+                    decision_type="factor_mining",
+                    action="rdagent_trigger",
+                    subject_type="rdagent_run",
+                    subject_id=info.get("run_id"),
+                    input_summary=info,
+                    reason="weekly RD-Agent candidate generation"
+                    if info.get("triggered")
+                    else f"weekly RD-Agent trigger failed: {info.get('trigger_error', 'unknown')}",
+                )
+            except Exception:
+                logger.debug("[autopilot] rdagent trigger decision failed", exc_info=True)
+
+        if self._rdagent_candidates_available():
+            return "rdagent", info
+        return "alpha158", info
+
+    def _rdagent_candidates_available(self) -> bool:
+        """True when RD-Agent has discovered/validated factor expressions."""
+        try:
+            with connection("qlib") as conn:
+                row = conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM rdagent_discovered_factors "
+                        "WHERE status IN ('discovered', 'validated')"
+                    )
+                ).fetchone()
+            return bool(row and int(row[0] or 0) > 0)
+        except Exception:
+            return False
 
     def _run_factor_backtest(self, run_id: str, policies: Policies) -> dict[str, Any]:
         user_id = resolve_user_id(policies)
@@ -466,7 +549,7 @@ class AutopilotOrchestrator:
         # factor set, same directions, same weights (SPEC-V2-009). Without
         # this, r2 backtested a 10-factor equal-weight mix while r4 deployed a
         # 6-factor re-weighted one — the evidence did not describe the product.
-        excluded = recent_factor_feedback(policies)
+        excluded = self._excluded_factors(policies)
         selection = select_factors(
             candidates,
             policies,
@@ -519,7 +602,175 @@ class AutopilotOrchestrator:
         result["selection_excluded"] = excluded
         result["expression"] = expression
         result["research_window"] = [start_date, end_date]
+
+        # P2 (SPEC-V3-001): every factor that passed screening enters the
+        # evergreen pool as probation; retired factors stay excluded above.
+        if policies.factor_pool_enabled:
+            try:
+                mining = self.dao.get_stage_result(run_id, Stage.FACTOR_MINING.value) or {}
+                pool_states = factor_pool.sync_candidates(
+                    factors, source=str(mining.get("source") or "alpha158"), qualified=True
+                )
+                result["factor_pool_states"] = pool_states
+            except Exception:
+                logger.warning("[autopilot %s] factor pool sync failed", run_id, exc_info=True)
         return result
+
+    def _excluded_factors(self, policies: Policies) -> dict[str, str]:
+        """Factors the next selection must skip: live feedback + retired pool."""
+        excluded: dict[str, str] = {}
+        try:
+            excluded.update(recent_factor_feedback(policies))
+        except Exception:
+            logger.debug("[autopilot] recent feedback lookup failed", exc_info=True)
+        if policies.factor_pool_enabled:
+            try:
+                for name, reason in factor_pool.retired_factor_names().items():
+                    excluded.setdefault(name, f"retired in factor pool: {reason}")
+            except Exception:
+                logger.debug("[autopilot] factor pool lookup failed", exc_info=True)
+        return excluded
+
+    # ── P2 helpers: OOS validation, shadow period, allocation, ledger ─────
+
+    def _oos_validation(
+        self,
+        factors: list[dict[str, Any]],
+        backtest: dict[str, Any],
+        policies: Policies,
+        universe_symbols: list[str],
+    ) -> dict[str, Any]:
+        """Walk-forward out-of-sample gate on the backtested factor mix."""
+        if not getattr(policies, "promotion_require_oos", False):
+            return {"required": False, "ok": None, "reason": "oos gate disabled"}
+        window = backtest.get("research_window") or []
+        if len(window) != 2:
+            return {"required": True, "ok": None, "reason": "research window unavailable"}
+        try:
+            start = datetime.fromisoformat(str(window[0])[:10]).date()
+            end = datetime.fromisoformat(str(window[1])[:10]).date()
+            return validation_mod.rolling_oos_validation(
+                factors,
+                start,
+                end,
+                policies,
+                instruments=[str(s) for s in (universe_symbols or [])][:300],
+            )
+        except Exception as exc:
+            logger.warning("[autopilot] oos validation failed: %s", exc)
+            return {"required": True, "ok": None, "reason": f"oos evaluation failed: {exc}"}
+
+    def _shadow_gate(
+        self,
+        expression: str,
+        factors: list[dict[str, Any]],
+        policies: Policies,
+        universe_symbols: list[str],
+    ) -> dict[str, Any]:
+        """Shadow-period state machine for a candidate about to be promoted."""
+        if not getattr(policies, "shadow_enabled", False):
+            return {"block": None, "reason": "shadow disabled"}
+        target = max(1, int(getattr(policies, "shadow_min_days", 1) or 1))
+        try:
+            existing = validation_mod.get_shadow_candidate(expression)
+            if existing is None:
+                rec = validation_mod.register_shadow_candidate(
+                    expression,
+                    factors,
+                    start_date=expected_data_date(business_date_cn()),
+                    target_days=target,
+                    instruments=[str(s) for s in (universe_symbols or [])][:300],
+                )
+                return {
+                    "block": "started",
+                    "status": "shadow",
+                    "days_observed": 0,
+                    "target_days": target,
+                    "start_date": str(rec.get("start_date")),
+                    "reason": f"shadow period started: 0/{target} trading days before promotion",
+                }
+            status = str(existing.get("status") or "shadow")
+            days = int(existing.get("days_observed") or 0)
+            rec_target = int(existing.get("target_days") or target)
+            info: dict[str, Any] = {
+                "status": status,
+                "days_observed": days,
+                "target_days": rec_target,
+                "mean_ic": existing.get("mean_ic"),
+                "start_date": str(existing.get("start_date")),
+            }
+            if status == "passed":
+                return {**info, "block": None, "reason": "shadow passed"}
+            if status == "shadow":
+                return {**info, "block": "in_progress", "reason": f"shadow period in progress: {days}/{rec_target} trading days"}
+            # failed / expired: reject this attempt and reopen a fresh window
+            validation_mod.register_shadow_candidate(
+                expression,
+                factors,
+                start_date=expected_data_date(business_date_cn()),
+                target_days=target,
+                instruments=[str(s) for s in (universe_symbols or [])][:300],
+            )
+            return {**info, "block": "failed", "reason": f"shadow period {status}: {existing.get('reason') or 'failed'}"}
+        except Exception as exc:
+            logger.warning("[autopilot] shadow gate unavailable: %s", exc)
+            return {"block": None, "reason": f"shadow gate unavailable: {exc}"}
+
+    def _allocation_plan(self, factors: list[dict[str, Any]], policies: Policies) -> Optional[dict[str, Any]]:
+        """Core/satellite capital split under the current market regime."""
+        try:
+            user_id = resolve_user_id(policies)
+            account_id = resolve_paper_account(user_id, policies)
+            account = get_paper_account(user_id, account_id) or {}
+            capital = float(account.get("balance") or 0.0) + float(account.get("market_value") or 0.0)
+            if capital <= 0:
+                capital = 1_000_000.0
+            production = factor_pool.production_factor_names() if policies.factor_pool_enabled else []
+            return allocation_mod.current_allocation(factors, production, capital)
+        except Exception:
+            logger.debug("[autopilot] allocation plan unavailable", exc_info=True)
+            return {"error": "allocation unavailable"}
+
+    def _record_experiment(
+        self,
+        run_id: str,
+        policies: Policies,
+        *,
+        factors: list[dict[str, Any]],
+        backtest: dict[str, Any],
+        metrics: dict[str, Any],
+        oos: Optional[dict[str, Any]],
+        shadow: Optional[dict[str, Any]],
+        deployment_expression: str,
+        outcome: str,
+        conclusion: str,
+        allocation: Optional[dict[str, Any]],
+    ) -> None:
+        """Persist this research round in the experiment ledger (SPEC-V3-004)."""
+        try:
+            mining = self.dao.get_stage_result(run_id, Stage.FACTOR_MINING.value) or {}
+            data_version = {
+                "qlib_range": list(self._qlib_calendar_range() or []),
+                "expected_date": expected_data_date(business_date_cn()).isoformat(),
+                "factor_source": mining.get("source") or "alpha158",
+            }
+            experiment_ledger.record_experiment(
+                run_id,
+                hypothesis=experiment_ledger.build_hypothesis(factors),
+                data_version=data_version,
+                research_window=backtest.get("research_window") or [],
+                factors=factors,
+                expression_hash=validation_mod.expression_hash(deployment_expression),
+                backtest_job_id=backtest.get("job_id"),
+                backtest_metrics=metrics,
+                oos_result=oos,
+                shadow_result=shadow,
+                allocation=allocation,
+                outcome=outcome,
+                conclusion=conclusion,
+            )
+        except Exception:
+            logger.warning("[autopilot %s] experiment ledger write failed", run_id, exc_info=True)
 
     def _run_factor_selection(self, run_id: str, policies: Policies) -> dict[str, Any]:
         user_id = resolve_user_id(policies)
@@ -531,7 +782,7 @@ class AutopilotOrchestrator:
         # the backtested mix). Only recompute when r2 is unavailable.
         backtest = self.dao.get_stage_result(run_id, Stage.FACTOR_BACKTEST.value) or {}
         previous_names = self._previous_selected_factors()
-        excluded = recent_factor_feedback(policies)
+        excluded = self._excluded_factors(policies)
         if backtest.get("selected_factors"):
             factors = backtest["selected_factors"]
             rejected = backtest.get("selection_rejected") or []
@@ -626,6 +877,70 @@ class AutopilotOrchestrator:
             except (TypeError, ValueError):
                 overlap_days = 0
 
+        # P2 (SPEC-V3-002): out-of-sample + shadow gate before capital is put
+        # live. Both only run after the cheap backtest promotion pre-check
+        # passes, so a clearly bad strategy is rejected without extra compute.
+        plan = {
+            "factors": factors,
+            "backtest_metrics": metrics,
+            "backtest_expression": backtest_expression,
+            "deployment_expression": deployment_expression,
+            "min_overlap_days": overlap_days,
+        }
+        precheck = pre_deploy_review(plan, policies)
+        oos: dict[str, Any] = {"ok": None, "reason": "skipped: promotion gate failed"}
+        shadow: dict[str, Any] = {}
+        if precheck["ok"]:
+            oos = self._oos_validation(factors, backtest, policies, universe_symbols)
+        if precheck["ok"] and oos.get("ok") is not False:
+            shadow = self._shadow_gate(deployment_expression, factors, policies, universe_symbols)
+        if precheck["ok"] and oos.get("ok") is False:
+            shadow = {"block": "rejected", "reason": f"out-of-sample validation failed: {oos.get('reason')}"}
+        if shadow.get("block") in ("started", "in_progress", "failed"):
+            action = "reject" if shadow["block"] == "failed" else "hold"
+            reason = str(shadow.get("reason") or "shadow period")
+            self.dao.record_decision(
+                run_id,
+                decision_type="deploy",
+                action=action,
+                subject_type="composite_strategy",
+                subject_id=str(composite["id"]),
+                input_summary={
+                    "composite_strategy_id": composite["id"],
+                    "paper_account_id": account_id,
+                    "factors": [f["name"] for f in factors],
+                    "backtest_metrics": metrics,
+                    "oos_result": oos,
+                    "shadow": shadow,
+                    "research_window": window,
+                },
+                reason=reason,
+            )
+            self._record_experiment(
+                run_id,
+                policies,
+                factors=factors,
+                backtest=backtest,
+                metrics=metrics,
+                oos=oos,
+                shadow=shadow,
+                deployment_expression=deployment_expression,
+                outcome="rejected" if action == "reject" else "shadowing",
+                conclusion=reason,
+                allocation=None,
+            )
+            emit_autopilot_alert(
+                f"deploy {action} (run {run_id}): {reason} [composite={composite['id']}]",
+                level="warning",
+                dedupe_key=f"deploy-{action}:{run_id}",
+            )
+            return {
+                "composite_strategy_id": composite["id"],
+                "deployment": {"success": False, "approval_status": "shadow" if action == "hold" else "rejected", "error": reason},
+                "oos_result": oos,
+                "shadow": shadow,
+            }
+
         deployment = deploy(
             user_id=user_id,
             composite_strategy_id=composite["id"],
@@ -648,6 +963,8 @@ class AutopilotOrchestrator:
         else:
             action = "hold"
 
+        allocation = self._allocation_plan(factors, policies) if precheck["ok"] else None
+
         self.dao.record_decision(
             run_id,
             decision_type="deploy",
@@ -662,12 +979,33 @@ class AutopilotOrchestrator:
                 "backtest_metrics": metrics,
                 "backtest_expression": backtest_expression[:500],
                 "risk_summary": deployment.get("risk_summary") or {},
+                "oos_result": oos,
+                "shadow": shadow,
+                "allocation": allocation,
                 "research_window": window,
             },
             reason=deployment.get("error")
             or f"deployed (deployment_id={deployment.get('deployment_id')})",
             approval_status=approval,
         )
+        self._record_experiment(
+            run_id,
+            policies,
+            factors=factors,
+            backtest=backtest,
+            metrics=metrics,
+            oos=oos,
+            shadow=shadow,
+            deployment_expression=deployment_expression,
+            outcome="deployed" if success else ("rejected" if action == "reject" else "held"),
+            conclusion=deployment.get("error") or f"{action} (deployment_id={deployment.get('deployment_id')})",
+            allocation=allocation,
+        )
+        if success and policies.factor_pool_enabled:
+            try:
+                factor_pool.mark_deployed([f["name"] for f in factors])
+            except Exception:
+                logger.warning("[autopilot %s] factor pool mark_deployed failed", run_id, exc_info=True)
         if not success:
             # Rejected by the promotion gate or held for approval — surface via
             # alert (negative results are recorded decisions too, SPEC-V2-002).
@@ -677,7 +1015,13 @@ class AutopilotOrchestrator:
                 level="warning",
                 dedupe_key=f"deploy-{action}:{run_id}",
             )
-        return {"composite_strategy_id": composite["id"], "deployment": deployment}
+        return {
+            "composite_strategy_id": composite["id"],
+            "deployment": deployment,
+            "oos_result": oos,
+            "shadow": shadow,
+            "allocation": allocation,
+        }
 
     def _run_premarket_check(self, run_id: str, policies: Policies) -> dict[str, Any]:
         if is_kill_switch_active(policies):
@@ -703,11 +1047,31 @@ class AutopilotOrchestrator:
         return PaperSettlementService().settle_all(business_date_cn())
 
     def _run_analysis(self, run_id: str, policies: Policies) -> dict[str, Any]:
-        """E2: deployment-scoped performance analytics (SPEC-V2-003)."""
+        """E2: deployment-scoped performance analytics (SPEC-V2-003).
+
+        Also advances open shadow candidates (SPEC-V3-002) so a candidate that
+        passes its shadow window is promoted on the next research round.
+        """
         user_id = resolve_user_id(policies)
         account_id = resolve_paper_account(user_id, policies)
         analytics = deployment_analytics(user_id, account_id)
-        return {"analytics": analytics, "account_id": account_id}
+        shadow_updates: list[dict[str, Any]] = []
+        if getattr(policies, "shadow_enabled", False):
+            try:
+                rows = validation_mod.advance_shadow_candidates(business_date_cn(), policies)
+                shadow_updates = [
+                    {
+                        "expression_hash": r.get("expression_hash"),
+                        "status": r.get("status"),
+                        "days_observed": r.get("days_observed"),
+                        "mean_ic": r.get("mean_ic"),
+                        "reason": r.get("reason"),
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                logger.warning("[autopilot %s] shadow advance failed", run_id, exc_info=True)
+        return {"analytics": analytics, "account_id": account_id, "shadow_updates": shadow_updates}
 
     def _run_strategy_adjust(self, run_id: str, policies: Policies) -> dict[str, Any]:
         analysis_result = self.dao.get_stage_result(run_id, Stage.ANALYSIS.value) or {}
@@ -768,6 +1132,31 @@ class AutopilotOrchestrator:
             },
             reason=action["reason"],
         )
+        # P2: eliminate feedback retires the factor in the evergreen pool so it
+        # is never selected again, and the experiment ledger records what
+        # happened live (SPEC-V3-001/004).
+        pool_retired: dict[str, str] = {}
+        if policies.factor_pool_enabled and feedback:
+            try:
+                eliminated = [
+                    f.get("factor")
+                    for f in feedback
+                    if f.get("factor") and f.get("action") == "eliminate"
+                ]
+                if eliminated:
+                    pool_retired = factor_pool.retire_factors(
+                        eliminated, reason=str(action.get("reason") or "live feedback")[:200]
+                    )
+            except Exception:
+                logger.warning("[autopilot %s] factor pool retirement failed", run_id, exc_info=True)
+        try:
+            experiment_ledger.record_experiment(
+                run_id,
+                live_feedback=feedback,
+                conclusion=f"{action['action']}: {action.get('reason')}",
+            )
+        except Exception:
+            logger.debug("[autopilot %s] experiment live update failed", run_id, exc_info=True)
         if action["action"] == "stop":
             emit_autopilot_alert(
                 f"stop decision executed={executed.get('executed')} (run {run_id}): {action['reason']} "
@@ -781,7 +1170,7 @@ class AutopilotOrchestrator:
                 level="warning",
                 dedupe_key=f"reduce-decision:{run_id}",
             )
-        return {**action, "execution": executed}
+        return {**action, "execution": executed, "pool_retired": pool_retired}
 
     def _execute_stop_decision(
         self, user_id: int, account_id: int, deployment_id: Optional[int] = None
@@ -1059,6 +1448,22 @@ class AutopilotOrchestrator:
         except Exception as exc:
             logger.debug("[autopilot] status report deployment lookup failed: %s", exc)
 
+        pool: dict[str, int] = {}
+        shadow: list[dict[str, Any]] = []
+        regime: dict[str, Any] = {}
+        try:
+            pool = factor_pool.pool_summary()
+        except Exception:
+            pool = {}
+        try:
+            shadow = validation_mod.shadow_list(limit=10)
+        except Exception:
+            shadow = []
+        try:
+            regime = allocation_mod.current_market_regime()
+        except Exception:
+            regime = {}
+
         return {
             "enabled": policies.enabled,
             "kill_switch": policies.kill_switch,
@@ -1069,6 +1474,9 @@ class AutopilotOrchestrator:
             "data_gate": gate,
             "paper_account_id": account_id,
             "active_deployment": deployment,
+            "factor_pool": pool,
+            "shadow_candidates": shadow,
+            "market_regime": regime,
             "recent_decisions": self.dao.list_decisions(limit=10),
             "policies": {
                 "promotion_min_sharpe": policies.promotion_min_sharpe,
@@ -1077,6 +1485,12 @@ class AutopilotOrchestrator:
                 "max_daily_loss_pct": policies.max_daily_loss_pct,
                 "min_observation_days": policies.min_observation_days,
                 "required_datasets": policies.required_datasets,
+                "factor_pool_enabled": policies.factor_pool_enabled,
+                "promotion_require_oos": policies.promotion_require_oos,
+                "promotion_min_oos_ic": policies.promotion_min_oos_ic,
+                "shadow_enabled": policies.shadow_enabled,
+                "shadow_min_days": policies.shadow_min_days,
+                "rdagent_weekly_enabled": policies.rdagent_weekly_enabled,
             },
         }
 
