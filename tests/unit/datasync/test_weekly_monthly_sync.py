@@ -4,7 +4,6 @@ These tests mock the database engine at the infrastructure level to avoid
 requiring actual MySQL connections during testing.
 """
 import sys
-import os
 import pytest
 from unittest.mock import patch, MagicMock
 from datetime import date

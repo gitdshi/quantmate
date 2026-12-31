@@ -97,6 +97,8 @@ class TestUserDao:
             assert user_id > 0
 
             # Verify insertion
+            from sqlalchemy import text
+
             row = db_connection_sync.execute(
                 text("SELECT username, email, is_active FROM users WHERE id = :id"),
                 {"id": user_id}

@@ -575,7 +575,7 @@ class TestFactorScreeningBatch10:
         rng = np.random.RandomState(42)
         n = 100
         idx = pd.MultiIndex.from_tuples(
-            [(f"000001.SZ", f"2024-01-{i+1:02d}") for i in range(n)],
+            [("000001.SZ", f"2024-01-{i+1:02d}") for i in range(n)],
             names=["instrument", "datetime"],
         )
         ohlcv = pd.DataFrame({

@@ -203,7 +203,7 @@ class TestIngestRepo:
         from app.datasync.service.tushare_ingest import ingest_repo
         ingest_repo(repo_date="20240101")
 
-    @patch(f"app.domains.extdata.dao.tushare_dao.upsert_repo_df", return_value=5)
+    @patch("app.domains.extdata.dao.tushare_dao.upsert_repo_df", return_value=5)
     @patch(f"{_MOD}.call_pro")
     def test_success(self, mock_call, mock_upsert):
         from app.datasync.service.tushare_ingest import ingest_repo
@@ -259,7 +259,7 @@ class TestIngestAllOtherData:
 # ═══ _fetch_existing_keys ═══════════════════════════════════════════
 
 class TestFetchExistingKeys:
-    @patch(f"app.domains.extdata.dao.tushare_dao.fetch_existing_keys", return_value={("A", "2024-01-01")})
+    @patch("app.domains.extdata.dao.tushare_dao.fetch_existing_keys", return_value={("A", "2024-01-01")})
     def test_delegates(self, mock_dao):
         from app.datasync.service.tushare_ingest import _fetch_existing_keys
         result = _fetch_existing_keys("stock_daily", "trade_date", "2024-01-01", "2024-06-01")
@@ -517,7 +517,7 @@ class TestIngestAllDaily:
 # ═══ get_failed_ts_codes ═══════════════════════════════════════════
 
 class TestGetFailedTsCodes:
-    @patch(f"app.domains.extdata.dao.tushare_dao.get_failed_ts_codes", return_value=["000001.SZ"])
+    @patch("app.domains.extdata.dao.tushare_dao.get_failed_ts_codes", return_value=["000001.SZ"])
     def test_delegates(self, mock_dao):
         from app.datasync.service.tushare_ingest import get_failed_ts_codes
         result = get_failed_ts_codes(limit=5)
@@ -560,7 +560,7 @@ class TestIngestErrorPaths:
         from app.datasync.service.tushare_ingest import ingest_moneyflow
         ingest_moneyflow(ts_code="000001.SZ")
 
-    @patch(f"app.domains.extdata.dao.tushare_dao.upsert_stock_basic", return_value=5)
+    @patch("app.domains.extdata.dao.tushare_dao.upsert_stock_basic", return_value=5)
     @patch(f"{_MOD}.call_pro")
     def test_ingest_stock_basic_success_path(self, mock_call, mock_upsert):
         """Test the code path where stock_basic actually has data."""

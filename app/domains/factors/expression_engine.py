@@ -667,7 +667,6 @@ def compute_qlib_factor_set(
     from app.infrastructure.qlib.qlib_config import (
         SUPPORTED_DATASETS,
         ensure_qlib_initialized,
-        get_qlib_data_range,
         is_qlib_available,
     )
 
@@ -782,7 +781,9 @@ def fetch_ohlcv(
             ``data_sync_status``, skipping incomplete/unsynced dates.
 
     Returns DataFrame indexed by (instrument, date) with columns:
-        open, high, low, close, volume, amount, factor
+        open, high, low, close, volume, amount, factor, vwap,
+        b_* (daily_basic valuation/liquidity), mf_* (moneyflow),
+        cyq_* (chip distribution), fi_* (point-in-time fundamentals)
     """
     params: dict[str, Any] = {}
     where_parts: list[str] = []
@@ -825,6 +826,28 @@ def fetch_ohlcv(
 
     df["date"] = pd.to_datetime(df["date"])
 
+    # Extra features (vwap / valuation / moneyflow / chips / PIT fundamentals)
+    # so custom expressions share the same field set as the Qlib store.
+    from app.infrastructure.qlib.extra_features import (
+        attach_extra_daily,
+        attach_financial_pit,
+        compute_vwap,
+        fetch_extra_daily,
+        fetch_financial_pit,
+    )
+
+    df["vwap"] = compute_vwap(df["amount"], df["volume"])
+    try:
+        extras = fetch_extra_daily(start_date, end_date, instruments=instruments)
+        df = attach_extra_daily(df, extras)
+        pit = fetch_financial_pit(start_date, end_date, instruments=instruments)
+        df = attach_financial_pit(df, pit)
+    except Exception:
+        logger.warning(
+            "[factor-engine] extra feature merge failed; continuing with price-volume only",
+            exc_info=True,
+        )
+
     if only_synced:
         synced_dates, _ = _stock_daily_sync_dates(start_date, end_date)
         if synced_dates is not None:
@@ -835,14 +858,15 @@ def fetch_ohlcv(
     # Apply price adjustment per instrument.
     if adjust and adjust != "none":
         df["factor"] = df.groupby("instrument")["factor"].ffill().fillna(1.0)
+        price_cols = [c for c in ("open", "high", "low", "close", "vwap") if c in df.columns]
         if adjust == "hfq":
             # Post-adjustment: raw_price * adj_factor
-            for col in ("open", "high", "low", "close"):
+            for col in price_cols:
                 df[col] = df[col] * df["factor"]
         elif adjust == "qfq":
             # Pre-adjustment: raw_price * (adj_factor / latest adj_factor per instrument)
             df["_latest_factor"] = df.groupby("instrument")["factor"].transform("last")
-            for col in ("open", "high", "low", "close"):
+            for col in price_cols:
                 df[col] = df[col] * df["factor"] / df["_latest_factor"]
             df = df.drop(columns=["_latest_factor"])
         else:

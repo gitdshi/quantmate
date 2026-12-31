@@ -28,7 +28,7 @@ multitasking==0.0.11
 mysql-connector-python==8.0.33
 narwhals==2.15.0
 nbformat==5.10.4
-numpy==2.4.1
+numpy==2.4.6
 orjson==3.11.6
 packaging==25.0
 pandas==2.3.3
@@ -54,16 +54,16 @@ requests==2.32.5
 docker>=7.1.0
 rpds-py==0.30.0
 rqdatac==3.4.1
-scipy==1.17.0
+scipy==1.17.1
 shiboken6==6.8.2.1
 simplejson==3.20.2
 six==1.17.0
 soupsieve==2.8.3
-SQLAlchemy==2.0.20
+SQLAlchemy==2.0.59
 TA-Lib==0.6.8
 tqdm==4.67.1
 traitlets==5.14.3
-tushare==1.4.24
+tushare==1.4.30
 typing_extensions==4.15.0
 tzdata==2025.3
 tzlocal==5.3.1
@@ -97,7 +97,7 @@ argon2-cffi>=21.3.0
 python-multipart>=0.0.6
 PyJWT>=2.8.0
 redis>=5.0.0
-rq>=1.15.0
+rq>=2.7,<3
 rdagent==0.8.0
 # rdagent 0.8.0 imports pydantic_ai.mcp.MCPServerStreamableHTTP, removed
 # in pydantic-ai 2.x — keep the 1.x line (last verified: 1.95.1, May 2026)
@@ -109,7 +109,7 @@ azureml-mlflow==1.62.0.post2
 mlflow==3.9.0
 mlflow-skinny==3.9.0
 schedule>=1.2.0
-akshare>=1.18.0
+akshare>=1.21.0
 
 # Bayesian hyperparameter optimisation (used by strategy parameter optimization)
 optuna>=3.6.0

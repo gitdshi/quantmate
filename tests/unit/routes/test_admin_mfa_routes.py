@@ -1,6 +1,7 @@
 """Tests for admin, audit, api_keys, sessions, mfa route files."""
 from __future__ import annotations
-import hashlib, json
+import hashlib
+import json
 from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI

@@ -220,7 +220,12 @@ def _normalize_daily_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         normalized["amount"] = 0.0
 
     normalized["date"] = pd.to_datetime(normalized["date"])
-    return normalized[["instrument", "date", "open", "high", "low", "close", "volume", "amount", "factor"]]
+
+    # Keep the canonical price columns first, then any extra feature columns
+    # (vwap / b_* / mf_* / cyq_* / fi_*) that upstream fetches attached.
+    base_cols = ["instrument", "date", "open", "high", "low", "close", "volume", "amount", "factor"]
+    extra_cols = [c for c in normalized.columns if c not in base_cols]
+    return normalized[base_cols + extra_cols]
 
 
 def fetch_tushare_daily(
@@ -263,6 +268,11 @@ def fetch_tushare_daily(
 
     with connection("tushare") as conn:
         df = pd.read_sql(text(query), conn, params=params)
+
+    if not df.empty:
+        from app.infrastructure.qlib.extra_features import compute_vwap
+
+        df["vwap"] = compute_vwap(df["amount"], df["vol"])
 
     return _normalize_daily_dataframe(df)
 
@@ -344,6 +354,30 @@ def convert_to_qlib_format(
         logger.warning("[qlib-converter] No data found to convert")
         return {"instrument_count": 0, "status": "empty"}
 
+    # Attach extras: valuation/liquidity, moneyflow, chip distribution and
+    # point-in-time fundamentals (SPEC: "use all tushare data for mining").
+    from app.infrastructure.qlib.extra_features import (
+        ALL_EXTRA_COLUMNS,
+        attach_extra_daily,
+        attach_financial_pit,
+        fetch_extra_daily,
+        fetch_financial_pit,
+    )
+
+    extras = fetch_extra_daily(start_date, end_date)
+    if not extras.empty:
+        extras = extras.copy()
+        extras["instrument"] = extras["instrument"].apply(_ts_code_to_qlib_instrument)
+    # Attach even when empty: NaN-filled bins keep the Qlib field schema
+    # complete so `$mf_*`-style expressions never hit missing-bin errors.
+    df = attach_extra_daily(df, extras)
+
+    pit = fetch_financial_pit(start_date, end_date)
+    if not pit.empty:
+        pit = pit.copy()
+        pit["instrument"] = pit["instrument"].apply(_ts_code_to_qlib_instrument)
+    df = attach_financial_pit(df, pit)
+
     instrument_count = df["instrument"].nunique()
     date_min = df["date"].min()
     date_max = df["date"].max()
@@ -414,7 +448,10 @@ def convert_to_qlib_format(
     # where start_index is the calendar position of the first value.
     # Instrument directory names MUST be lowercase (qlib lowercases
     # instrument names when constructing file paths).
-    feature_cols = ["open", "high", "low", "close", "volume", "amount", "factor"]
+    feature_cols = [
+        c for c in ["open", "high", "low", "close", "volume", "amount", "factor", *ALL_EXTRA_COLUMNS]
+        if c in df.columns
+    ]
     calendar_dates = sorted(df["date"].unique())
     calendar_index = pd.DatetimeIndex(calendar_dates)
     cal_pos = {d: i for i, d in enumerate(calendar_index)}
