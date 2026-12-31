@@ -438,6 +438,46 @@ def test_trim_oos_keeps_fold_test_ic_and_drops_detail():
     assert trimmed["ok"] is True
 
 
+def test_record_experiment_update_skips_none_conclusion_and_feedback(monkeypatch):
+    """e3 pure holds pass conclusion=None / feedback=None; they must not
+    overwrite the promotion conclusion or recorded live feedback (SPEC-V3-004)."""
+
+    class _Res:
+        def fetchone(self):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(_mapping={"id": 7, "run_id": "ap-run-x"})
+
+    class _Conn:
+        def __init__(self):
+            self.updates = []
+
+        def execute(self, sql, params=None):
+            s = str(sql)
+            if s.startswith("UPDATE"):
+                self.updates.append((s, params))
+            return _Res()
+
+        def commit(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    conn = _Conn()
+    monkeypatch.setattr(experiment_ledger, "connection", lambda db: conn)
+    experiment_ledger.record_experiment(
+        "ap-run-x", live_feedback=None, conclusion=None
+    )
+    assert len(conn.updates) == 1
+    sql, params = conn.updates[0]
+    assert "conclusion" not in sql
+    assert "live_feedback" not in sql
+
+
 # ── Policies round-trip ──────────────────────────────────────────────────
 
 

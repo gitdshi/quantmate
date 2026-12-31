@@ -1150,10 +1150,18 @@ class AutopilotOrchestrator:
             except Exception:
                 logger.warning("[autopilot %s] factor pool retirement failed", run_id, exc_info=True)
         try:
+            # Only stamp a live conclusion when e3 actually evaluated a
+            # deployment (feedback / stop / reduce). Pure holds (no deployment
+            # or observation window too short) must not clobber the promotion
+            # conclusion r4 already wrote (e.g. the reject reason), and an
+            # empty feedback list must not wipe recorded live feedback.
+            live_conclusion = None
+            if deployment_id and (feedback or action["action"] in ("stop", "reduce")):
+                live_conclusion = f"{action['action']}: {action.get('reason')}"
             experiment_ledger.record_experiment(
                 run_id,
-                live_feedback=feedback,
-                conclusion=f"{action['action']}: {action.get('reason')}",
+                live_feedback=feedback or None,
+                conclusion=live_conclusion,
             )
         except Exception:
             logger.debug("[autopilot %s] experiment live update failed", run_id, exc_info=True)
