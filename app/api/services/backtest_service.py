@@ -671,6 +671,7 @@ class BacktestService(BacktestServiceV2):
         size: int | None = None,
         benchmark: Optional[str] = None,
         period: str = "daily",
+        user_id: Optional[int] = None,
     ) -> Optional[BacktestResult]:
         capital = _default_backtest_capital() if capital is None else capital
         rate = _default_backtest_rate() if rate is None else rate
@@ -679,7 +680,7 @@ class BacktestService(BacktestServiceV2):
         benchmark = _default_backtest_benchmark() if benchmark is None else benchmark
 
         interval_enum, backtesting_engine_cls, backtesting_mode_enum = _require_vnpy_backtesting()
-        strategy_cls = self._get_strategy_class(strategy_id, strategy_class)
+        strategy_cls = self._get_strategy_class(strategy_id, strategy_class, user_id=user_id)
         interval_map = {
             "daily": interval_enum.DAILY,
             "weekly": interval_enum.WEEKLY,

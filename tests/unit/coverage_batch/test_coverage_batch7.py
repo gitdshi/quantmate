@@ -645,7 +645,7 @@ class TestBacktestServiceRunSingle:
         })
 
         svc = mod.BacktestService()
-        monkeypatch.setattr(svc, "_get_strategy_class", lambda sid, scls: mock_cls)
+        monkeypatch.setattr(svc, "_get_strategy_class", lambda sid, scls, user_id=None: mock_cls)
 
         result = svc.run_single_backtest(
             strategy_id=1, strategy_class=None,
@@ -666,7 +666,7 @@ class TestBacktestServiceRunSingle:
         mock_cls.get_class_parameters.return_value = {}
 
         svc = mod.BacktestService()
-        monkeypatch.setattr(svc, "_get_strategy_class", lambda sid, scls: mock_cls)
+        monkeypatch.setattr(svc, "_get_strategy_class", lambda sid, scls, user_id=None: mock_cls)
 
         with pytest.raises(RuntimeError, match="No historical bar data"):
             svc.run_single_backtest(

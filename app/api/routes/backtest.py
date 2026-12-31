@@ -569,6 +569,7 @@ async def run_backtest_task(job_id: str, request: BacktestRequest, user_id: int)
             size=request.size,
             benchmark=getattr(request, "benchmark", None),
             period=getattr(request, "period", "daily"),
+            user_id=user_id,
         )
 
         job.status = BacktestStatus.COMPLETED
@@ -674,6 +675,7 @@ async def run_batch_backtest_task(job_id: str, request: BatchBacktestRequest, us
                     size=request.size,
                     benchmark=getattr(request, "benchmark", None),
                     period=getattr(request, "period", "daily"),
+                    user_id=user_id,
                 )
                 if result:
                     results.append(result)
