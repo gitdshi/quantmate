@@ -199,22 +199,29 @@ def split_core_satellite(
 
 
 def benchmark_closes(benchmark: str = "000300.SH", days: int = 120) -> List[float]:
-    """Latest ``days`` closes for a benchmark index from ``index_daily``."""
-    try:
-        with connection("quantmate") as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT close FROM index_daily WHERE index_code = :code "
-                    "ORDER BY trade_date DESC LIMIT :d"
-                ),
-                {"code": benchmark, "d": max(1, int(days))},
-            ).fetchall()
-        closes = [float(r.close) for r in rows if r.close is not None]
-        closes.reverse()
-        return closes
-    except Exception:
-        logger.debug("[autopilot] benchmark closes unavailable", exc_info=True)
-        return []
+    """Latest ``days`` closes for a benchmark index from ``index_daily``.
+
+    The index table lives in the market-data schemas (``tushare`` for the
+    primary Tushare ingest, ``akshare`` as fallback), never in ``quantmate``.
+    """
+    closes: List[float] = []
+    for db in ("tushare", "akshare"):
+        try:
+            with connection(db) as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT close FROM index_daily WHERE index_code = :code "
+                        "ORDER BY trade_date DESC LIMIT :d"
+                    ),
+                    {"code": benchmark, "d": max(1, int(days))},
+                ).fetchall()
+            closes = [float(r.close) for r in rows if r.close is not None]
+            if closes:
+                break
+        except Exception:
+            logger.debug("[autopilot] benchmark closes unavailable in %s", db, exc_info=True)
+    closes.reverse()
+    return closes
 
 
 def current_market_regime(benchmark: str = "000300.SH") -> Dict[str, Any]:

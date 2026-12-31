@@ -361,6 +361,64 @@ def test_split_core_satellite_empty_factors():
     assert alloc["factors"] == []
 
 
+def test_benchmark_closes_falls_back_from_tushare_to_akshare(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    class _Conn:
+        def execute(self, sql, params):
+            return self
+
+        def fetchall(self):
+            return [SimpleNamespace(close=3.0), SimpleNamespace(close=2.0)]
+
+    class _Ctx:
+        def __enter__(self):
+            return _Conn()
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_connection(db):
+        calls.append(db)
+        if db == "tushare":
+            raise RuntimeError("table missing")
+        return _Ctx()
+
+    monkeypatch.setattr(allocation, "connection", fake_connection)
+    assert allocation.benchmark_closes() == [2.0, 3.0]
+    assert calls == ["tushare", "akshare"]
+
+
+def test_benchmark_closes_uses_tushare_first(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    class _Conn:
+        def execute(self, sql, params):
+            return self
+
+        def fetchall(self):
+            return [SimpleNamespace(close=4.0), SimpleNamespace(close=5.0)]
+
+    class _Ctx:
+        def __enter__(self):
+            return _Conn()
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_connection(db):
+        calls.append(db)
+        return _Ctx()
+
+    monkeypatch.setattr(allocation, "connection", fake_connection)
+    assert allocation.benchmark_closes() == [5.0, 4.0]
+    assert calls == ["tushare"]
+
+
 # ── Experiment ledger helpers (SPEC-V3-004) ──────────────────────────────
 
 
