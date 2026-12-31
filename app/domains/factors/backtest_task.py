@@ -209,6 +209,94 @@ def _latest_factor_snapshot(factor_values: pd.Series, top_n: int, direction: flo
     ]
 
 
+def _prefill_factor_score_cache(
+    expression: str,
+    market_data_by_day: dict[str, dict[str, dict[str, float]]],
+    instruments: list[str],
+    min_volume: Optional[float] = None,
+) -> int:
+    """Evaluate the expression once over the full panel and seed the factor cache.
+
+    ``CompositeBacktestEngine`` asks the orchestrator for factor scores on every
+    trading day using an ever-growing history window. On a cold cache this is
+    O(days^2) expression evaluations (~40 min for a 2y CSI300 backtest) and the
+    RQ job times out at 1800s. Because the expression engine's operators are
+    causal, evaluating the whole panel once yields exactly the per-day values the
+    engine would compute; writing them under the per-day cache keys turns every
+    engine lookup into a cache hit. Returns the number of day keys written (0
+    means the optimization was skipped and the engine falls back to computing).
+    """
+    if not expression or not instruments or not market_data_by_day:
+        return 0
+
+    from app.domains.composite.factor_cache import get_factor_cache
+    from app.domains.composite.orchestrator import _normalize_ohlcv_row
+
+    try:
+        rows: list[dict[str, Any]] = []
+        for day_str in sorted(market_data_by_day):
+            day_data = market_data_by_day.get(day_str) or {}
+            for symbol in instruments:
+                snapshot = day_data.get(symbol)
+                if not snapshot:
+                    continue
+                rows.append(_normalize_ohlcv_row(symbol, snapshot, day_str))
+        if not rows:
+            return 0
+
+        frame = pd.DataFrame(rows).sort_values(["instrument", "datetime"])
+        frame = frame.set_index(["instrument", "datetime"])[["open", "high", "low", "close", "volume"]]
+        eval_frame = augment_factor_eval_ohlcv(frame)
+        factor_values = compute_custom_factor(expression, eval_frame)
+        if factor_values.empty:
+            return 0
+
+        wide = (
+            factor_values.rename("score")
+            .reset_index()
+            .pivot(index="datetime", columns="instrument", values="score")
+            .sort_index()
+            .ffill()
+        )
+        if wide.empty:
+            return 0
+
+        cache = get_factor_cache()
+        universe = sorted(instruments)
+        written = 0
+        for day_str in sorted(market_data_by_day):
+            ts = pd.Timestamp(day_str)
+            if ts not in wide.index:
+                continue
+            scores = wide.loc[ts].dropna().astype(float)
+            if scores.empty:
+                continue
+            cache.set(
+                cache.make_key(expression, universe, day_str, day_str),
+                scores.reindex(universe).dropna(),
+            )
+            written += 1
+
+            if min_volume:
+                day_data = market_data_by_day.get(day_str) or {}
+                eligible = sorted(
+                    s for s in instruments if (day_data.get(s) or {}).get("volume", 0) >= min_volume
+                )
+                if eligible and len(eligible) != len(instruments):
+                    cache.set(
+                        cache.make_key(expression, eligible, day_str, day_str),
+                        scores.reindex(eligible).dropna(),
+                    )
+        return written
+    except Exception:
+        logger.warning(
+            "[factor-cache] prefill skipped for expression %.60s; engine will compute per day",
+            expression,
+            exc_info=True,
+        )
+        return 0
+
+
 def _upsert_factor_history(
     *,
     user_id: int,
@@ -320,6 +408,12 @@ def run_factor_backtest_task(job_id: str, user_id: int, request_payload: dict[st
             universe_components,
             trading_components,
             risk_components,
+        )
+        _prefill_factor_score_cache(
+            normalized_expression,
+            market_data,
+            instruments,
+            min_volume=profile.get("min_volume"),
         )
         engine = CompositeBacktestEngine(
             orchestrator=orchestrator,
