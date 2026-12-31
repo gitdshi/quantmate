@@ -10,6 +10,7 @@ try:
 except Exception:
     ak = None  # type: ignore[assignment]
 
+from app.infrastructure.akshare_compat import resolve_ak_api
 from app.infrastructure.config import get_runtime_int
 from app.infrastructure.runtime_cache import ExpiringCache
 
@@ -79,7 +80,7 @@ class SentimentService:
 
         index_df = None
         try:
-            index_df = ak.stock_zh_index_spot_em()
+            index_df = resolve_ak_api(ak, "stock_zh_index_spot_em")()
         except Exception as exc:
             logger.debug("sentiment index fetch failed: %s", exc)
 

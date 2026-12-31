@@ -38,8 +38,9 @@ class AkShareDataSource(BaseDataSource):
     def test_connection(self) -> bool:
         try:
             import akshare as ak
+            from app.infrastructure.akshare_compat import resolve_ak_api
 
-            ak.stock_zh_index_spot_em()
+            resolve_ak_api(ak, "stock_zh_index_spot_em")()
             return True
         except Exception as e:
             logger.warning("AkShare connection test failed: %s", e)

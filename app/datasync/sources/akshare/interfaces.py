@@ -92,7 +92,9 @@ class AkShareIndexSpotInterface(BaseIngestInterface):
             from app.infrastructure.db.connections import get_akshare_engine
             from sqlalchemy import text
 
-            df = call_ak("stock_zh_index_spot_sina", ak.stock_zh_index_spot_sina)
+            from app.infrastructure.akshare_compat import resolve_ak_api
+
+            df = call_ak("stock_zh_index_spot_sina", resolve_ak_api(ak, "stock_zh_index_spot_sina"))
             if df is None or df.empty:
                 return SyncResult(SyncStatus.SUCCESS, 0, "No data")
 

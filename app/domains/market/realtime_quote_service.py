@@ -21,6 +21,7 @@ except Exception as _e:  # pragma: no cover - environment dependent
     _AKSHARE_IMPORT_ERROR = _e
 import pandas as pd
 
+from app.infrastructure.akshare_compat import resolve_ak_api
 from app.infrastructure.config import get_runtime_float, get_runtime_int
 
 logger = logging.getLogger(__name__)
@@ -284,7 +285,7 @@ class RealtimeQuoteService:
         # Fallback to akshare bulk (cached)
         if ak is None:
             raise RuntimeError(f"AkShare not available: {_AKSHARE_IMPORT_ERROR}")
-        df = _fetch_akshare_with_timeout(ak.stock_hk_spot, "hk_spot")
+        df = _fetch_akshare_with_timeout(resolve_ak_api(ak, "stock_hk_spot"), "hk_spot")
         if "symbol" not in df.columns:
             raise ValueError("Unexpected response for HK spot quotes")
         row = df.loc[df["symbol"].astype(str) == code]
@@ -387,7 +388,7 @@ class RealtimeQuoteService:
         if ak is None:
             raise RuntimeError(f"AkShare not available: {_AKSHARE_IMPORT_ERROR}")
         sym = self._normalize_symbol(symbol)
-        df = _fetch_akshare_with_timeout(ak.forex_spot_em, "fx_spot")
+        df = _fetch_akshare_with_timeout(resolve_ak_api(ak, "forex_spot_em"), "fx_spot")
         if "代码" not in df.columns:
             raise ValueError("Unexpected response for FX spot quotes")
         codes = df["代码"].astype(str).apply(self._normalize_symbol)
@@ -418,7 +419,7 @@ class RealtimeQuoteService:
         if ak is None:
             raise RuntimeError(f"AkShare not available: {_AKSHARE_IMPORT_ERROR}")
         sym = self._normalize_symbol(symbol)
-        df = _fetch_akshare_with_timeout(ak.futures_zh_spot, "futures_spot")
+        df = _fetch_akshare_with_timeout(resolve_ak_api(ak, "futures_zh_spot"), "futures_spot")
         if "symbol" not in df.columns:
             raise ValueError("Unexpected response for futures spot quotes")
         codes = df["symbol"].astype(str).apply(self._normalize_symbol)
@@ -449,7 +450,7 @@ class RealtimeQuoteService:
         if ak is None:
             raise RuntimeError(f"AkShare not available: {_AKSHARE_IMPORT_ERROR}")
         sym = self._normalize_symbol(symbol)
-        df = _fetch_akshare_with_timeout(ak.crypto_js_spot, "crypto_spot")
+        df = _fetch_akshare_with_timeout(resolve_ak_api(ak, "crypto_js_spot"), "crypto_spot")
         if "交易品种" not in df.columns:
             raise ValueError("Unexpected response for crypto spot quotes")
         codes = df["交易品种"].astype(str).apply(self._normalize_symbol)

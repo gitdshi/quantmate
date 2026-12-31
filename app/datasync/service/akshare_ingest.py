@@ -16,6 +16,7 @@ import logging
 import pandas as pd
 import akshare as ak
 
+from app.infrastructure.akshare_compat import resolve_ak_api
 from app.infrastructure.config import get_runtime_int
 
 logging.basicConfig(level=logging.INFO)
@@ -213,7 +214,7 @@ def ingest_index_daily(symbol: str = "sh000300", start_date: str = None) -> int:
     try:
         logger.info(f"Fetching index daily data for {symbol}...")
         # Fetch data from AkShare with per-endpoint rate limiting
-        df = call_ak("stock_zh_index_daily", ak.stock_zh_index_daily, symbol=symbol)
+        df = call_ak("stock_zh_index_daily", resolve_ak_api(ak, "stock_zh_index_daily"), symbol=symbol)
 
         if df is None or df.empty:
             logger.warning(f"No data returned for {symbol}")

@@ -27,6 +27,7 @@ import pandas as pd
 sys.path.insert(0, str(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 # Import ingest modules
+from app.infrastructure.akshare_compat import resolve_ak_api
 from app.infrastructure.logging.logging_setup import configure_logging
 from app.infrastructure.config import get_runtime_bool, get_runtime_int, get_runtime_str
 from app.datasync.service.tushare_ingest import (
@@ -273,7 +274,7 @@ def get_trade_calendar(start_date: date, end_date: date) -> List[date]:
     # Fetch from AkShare and cache
     if AKSHARE_AVAILABLE:
         try:
-            df = ak.tool_trade_date_hist_sina()
+            df = resolve_ak_api(ak, "tool_trade_date_hist_sina")()
             if df is not None and not df.empty:
                 df["trade_date"] = pd.to_datetime(df["trade_date"])
                 # Cache all dates to DB
@@ -316,7 +317,7 @@ def refresh_trade_calendar() -> bool:
         return False
 
     try:
-        df = ak.tool_trade_date_hist_sina()
+        df = resolve_ak_api(ak, "tool_trade_date_hist_sina")()
         if df is None or df.empty:
             logger.warning("AkShare returned no trade dates")
             return False

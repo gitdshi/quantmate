@@ -14,6 +14,7 @@ except Exception:
 from sqlalchemy import text
 
 from app.domains.extdata.dao.data_sync_status_dao import get_cached_trade_dates
+from app.infrastructure.akshare_compat import resolve_ak_api
 from app.infrastructure.config import get_runtime_int
 from app.infrastructure.db.connections import connection
 from app.infrastructure.runtime_cache import ExpiringCache
@@ -137,7 +138,7 @@ class CalendarService:
             return {"exchange": exchange, "trade_days": [], "source": "unavailable"}
 
         try:
-            df = ak.tool_trade_date_hist_sina()
+            df = resolve_ak_api(ak, "tool_trade_date_hist_sina")()
             if "trade_date" in df.columns:
                 df["trade_date"] = df["trade_date"].astype(str)
                 mask = (df["trade_date"] >= start_date.strftime("%Y-%m-%d")) & (
@@ -223,7 +224,7 @@ class CalendarService:
 
     def _macro_events(self, start: date, end: date) -> list[dict[str, Any]]:
         try:
-            df = ak.news_economic_baidu(date=start.strftime("%Y%m%d"))
+            df = resolve_ak_api(ak, "news_economic_baidu")(date=start.strftime("%Y%m%d"))
             items: list[dict[str, Any]] = []
             for _, row in df.iterrows():
                 item_date = _format_date_value(row.get("date", row.get("日期", "")))

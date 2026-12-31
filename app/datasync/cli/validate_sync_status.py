@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 
 os.environ["LOG_LEVEL"] = "ERROR"
 
+from app.infrastructure.akshare_compat import resolve_ak_api  # noqa: E402
 from app.infrastructure.db.connections import (  # noqa: E402
     get_akshare_engine,
     get_quantmate_engine,
@@ -72,7 +73,7 @@ def get_trade_dates(start: date, end: date) -> list[date]:
         try:
             import pandas as pd
 
-            df = ak.tool_trade_date_hist_sina()
+            df = resolve_ak_api(ak, "tool_trade_date_hist_sina")()
             if df is not None and not df.empty:
                 df["trade_date"] = pd.to_datetime(df["trade_date"])
                 mask = (df["trade_date"].dt.date >= start) & (df["trade_date"].dt.date <= end)
