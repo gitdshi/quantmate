@@ -387,6 +387,12 @@ class _PaperCtaEngine:
     def send_email(self, msg: str, strategy: Any = None) -> None:
         pass
 
+    # vnpy >= 4.4 renamed the template hook chain to send_notification;
+    # strategies calling send_email / send_notification both end up here
+    # via CtaTemplate.send_notification -> engine.send_notification.
+    def send_notification(self, msg: str, strategy: Any = None) -> None:
+        pass
+
     # -- Internal helpers -----------------------------------
 
     def _execute_order(
@@ -683,7 +689,9 @@ class PaperStrategyExecutor:
 
     def stop_deployment(self, deployment_id: int) -> bool:
         """Signal a running deployment to stop."""
-        event = self._stop_events.get(deployment_id)
+        # Pop so the event can never linger on the singleton after the
+        # thread is gone (stopping twice returns False, like a real stop).
+        event = self._stop_events.pop(deployment_id, None)
         if not event:
             return False
         event.set()

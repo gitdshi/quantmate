@@ -142,12 +142,17 @@ class VnpyTradingService:
             from vnpy.event import EventEngine
             from vnpy.trader.engine import MainEngine
 
+            # Resolve the gateway class BEFORE creating the MainEngine:
+            # MainEngine.__init__ starts the EventEngine's non-daemon
+            # threads, and if gateway resolution fails below they would
+            # leak forever (pytest hangs at interpreter exit).
+            gateway_cls = self._resolve_gateway_class(gateway_type)
+
             if self._main_engine is None:
                 event_engine = EventEngine()
                 self._main_engine = MainEngine(event_engine)
                 self._register_event_handlers()
 
-            gateway_cls = self._resolve_gateway_class(gateway_type)
             self._main_engine.add_gateway(gateway_cls)
             self._main_engine.connect(gateway_config, gateway_cls.default_name)
 

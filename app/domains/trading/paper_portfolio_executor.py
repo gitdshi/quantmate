@@ -141,6 +141,12 @@ class _PaperPortfolioEngine:
     def send_email(self, msg: str, strategy: Any = None) -> None:
         pass
 
+    # vnpy >= 4.4 renamed the template hook chain to send_notification;
+    # strategies calling send_email / send_notification both end up here
+    # via StrategyTemplate.send_notification -> engine.send_notification.
+    def send_notification(self, msg: str, strategy: Any = None) -> None:
+        pass
+
     def get_engine_type(self):
         from vnpy_portfoliostrategy.base import EngineType
 
