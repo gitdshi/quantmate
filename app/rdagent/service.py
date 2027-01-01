@@ -615,6 +615,15 @@ def _resolve_retry_chat_model(env: dict[str, str], retryable_error: str | None) 
     if not retryable_error or not env.get("OLLAMA_API_BASE"):
         return None
 
+    # When an external OpenAI-compatible provider (e.g. OpenRouter) is
+    # configured, its litellm client already retries transient 429/timeout
+    # errors. Falling back to a CPU-only local 7B model takes 10-20 min per
+    # call (600s read timeout) and consistently fails, wasting the whole run.
+    openai_api_key = env.get("OPENAI_API_KEY")
+    openai_api_base = env.get("OPENAI_API_BASE") or env.get("OPENAI_BASE_URL")
+    if openai_api_key and openai_api_base and "ollama" not in openai_api_base.lower():
+        return None
+
     ollama_model = env.get("RDAGENT_OLLAMA_CHAT_MODEL", _OLLAMA_CHAT_MODEL)
     ollama_fast_model = env.get("RDAGENT_OLLAMA_FAST_CHAT_MODEL", _OLLAMA_FAST_CHAT_MODEL)
     current_model = env.get("CHAT_MODEL")

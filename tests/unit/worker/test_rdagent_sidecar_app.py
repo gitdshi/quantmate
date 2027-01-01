@@ -280,6 +280,31 @@ def test_seed_factor_prompt_data_creates_expected_assets(tmp_path, monkeypatch):
     assert support_sitecustomize_path.exists()
 
 
+def test_retry_chat_model_skips_ollama_when_external_provider_configured():
+    module = _load_sidecar_module()
+
+    env = {
+        "OLLAMA_API_BASE": "http://172.17.0.1:11434",
+        "OPENAI_API_KEY": "sk-test",
+        "OPENAI_API_BASE": "https://openrouter.ai/api/v1",
+        "CHAT_MODEL": "openai/z-ai/glm-5.3:free",
+        "RDAGENT_OLLAMA_CHAT_MODEL": "ollama/qwen2.5-coder:7b",
+    }
+    assert module._resolve_retry_chat_model(env, "RateLimitError: 429") is None
+
+
+def test_retry_chat_model_uses_ollama_when_no_external_provider():
+    module = _load_sidecar_module()
+
+    env = {
+        "OLLAMA_API_BASE": "http://172.17.0.1:11434",
+        "CHAT_MODEL": "ollama/qwen2.5:0.5b",
+        "RDAGENT_OLLAMA_CHAT_MODEL": "ollama/qwen2.5:0.5b",
+        "RDAGENT_OLLAMA_FAST_CHAT_MODEL": "ollama/qwen2.5-coder:7b",
+    }
+    assert module._resolve_retry_chat_model(env, "RateLimitError: 429") == "ollama/qwen2.5-coder:7b"
+
+
 def test_sitecustomize_falls_back_to_default_hdf_key(tmp_path, monkeypatch):
     module = _load_sidecar_module()
 
