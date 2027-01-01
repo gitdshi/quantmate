@@ -215,6 +215,23 @@ class TestNewExtraSources:
         # to avoid ambiguous column errors.
         assert "SELECT ts_code, trade_date, rzye" in src
 
+    def test_daily_basic_query_aliases_match_extra_columns(self):
+        """daily_basic columns must be aliased to b_* or all 7 land as NaN."""
+        from app.infrastructure.qlib import extra_features as ef
+        import inspect
+
+        src = inspect.getsource(ef.fetch_extra_daily)
+        for alias in (
+            "turnover_rate AS b_turnover_rate",
+            "turnover_rate_f AS b_turnover_rate_f",
+            "volume_ratio AS b_volume_ratio",
+            "pe_ttm AS b_pe_ttm",
+            "pb AS b_pb",
+            "total_mv AS b_total_mv",
+            "circ_mv AS b_circ_mv",
+        ):
+            assert alias in src, f"missing daily_basic alias: {alias}"
+
     def test_fetch_merges_new_sources_and_fills_nan(self, monkeypatch):
         from app.infrastructure.qlib import extra_features as ef
 

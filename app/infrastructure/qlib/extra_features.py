@@ -118,8 +118,13 @@ def fetch_extra_daily(
     queries = {
         "daily_basic": f"""
             SELECT ts_code, trade_date,
-                   turnover_rate, turnover_rate_f, volume_ratio,
-                   pe_ttm, pb, total_mv, circ_mv
+                   turnover_rate AS b_turnover_rate,
+                   turnover_rate_f AS b_turnover_rate_f,
+                   volume_ratio AS b_volume_ratio,
+                   pe_ttm AS b_pe_ttm,
+                   pb AS b_pb,
+                   total_mv AS b_total_mv,
+                   circ_mv AS b_circ_mv
             FROM daily_basic
             WHERE 1=1 {where_sql}{key_sql}
         """,
