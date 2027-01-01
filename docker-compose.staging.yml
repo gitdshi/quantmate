@@ -274,6 +274,8 @@ services:
       - RDAGENT_WORKSPACE=/tmp/rdagent_workspace
       - CHAT_MODEL=${RDAGENT_LLM_MODEL:-minimax-m2.5-free}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_API_BASE=${OPENAI_API_BASE:-}
+      - OPENAI_BASE_URL=${OPENAI_API_BASE:-}
       - OPENCODE_AI_API_KEY=${OPENCODE_AI_API_KEY:-}
       - OPENCODE_AI_API_BASE=${OPENCODE_AI_API_BASE:-https://opencode.ai/zen/v1}
       - OLLAMA_API_BASE=${OLLAMA_API_BASE:-http://172.17.0.1:11434}
