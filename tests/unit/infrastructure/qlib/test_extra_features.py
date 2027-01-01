@@ -4,11 +4,14 @@ import pandas as pd
 import pytest
 
 from app.infrastructure.qlib.extra_features import (
+    EVENT_PIT_COLUMNS,
     EXTRA_DAILY_COLUMNS,
     FINANCIAL_COLUMNS,
+    attach_event_pit,
     attach_extra_daily,
     attach_financial_pit,
     compute_vwap,
+    fetch_event_pit,
     fetch_extra_daily,
     fetch_financial_pit,
 )
@@ -274,3 +277,137 @@ class TestNewExtraSources:
         # Failed sources degrade to NaN, not errors.
         assert result["limit_times"].isna().all()
         assert result["inst_net_buy"].isna().all()
+
+
+class TestDailyQuoteAndFlowSources:
+    """bak_daily / hsgt_top10 / moneyflow_dc columns (2027-01 second batch)."""
+
+    def test_new_daily_columns_registered(self):
+        assert {"bk_buy_ratio", "bk_swing", "bk_vol_ratio", "hsgt_net_buy", "dc_net_rate"}.issubset(
+            set(EXTRA_DAILY_COLUMNS)
+        )
+
+    def test_attach_merges_new_sources(self):
+        price = pd.DataFrame(
+            {
+                "instrument": ["000001.SZ"],
+                "date": pd.to_datetime(["2026-01-05"]),
+                "close": [10.0],
+            }
+        )
+        extras = pd.DataFrame(
+            {
+                "instrument": ["000001.SZ"],
+                "date": pd.to_datetime(["2026-01-05"]),
+                "bk_buy_ratio": [0.52],
+                "hsgt_net_buy": [-1234.5],
+                "dc_net_rate": [3.2],
+            }
+        )
+        out = attach_extra_daily(price, extras)
+        assert out.loc[0, "bk_buy_ratio"] == pytest.approx(0.52)
+        assert out.loc[0, "hsgt_net_buy"] == pytest.approx(-1234.5)
+        assert out.loc[0, "dc_net_rate"] == pytest.approx(3.2)
+        # Other columns still NaN-filled.
+        assert out["mgn_rzye_ratio"].isna().all()
+
+
+class TestEventPit:
+    """Point-in-time event features (holder count / pledge / forecast / express / holder trades)."""
+
+    def _daily(self):
+        return pd.DataFrame(
+            {
+                "instrument": ["000001.SZ", "000001.SZ", "000001.SZ"],
+                "date": pd.to_datetime(["2026-01-01", "2026-01-10", "2026-01-20"]),
+                "close": [10.0, 10.0, 10.0],
+            }
+        )
+
+    def test_columns_registered_and_in_all(self):
+        from app.infrastructure.qlib.extra_features import ALL_EXTRA_COLUMNS
+
+        expected = {
+            "hn_holder_num",
+            "hn_holder_chg",
+            "pl_pledge_ratio",
+            "fc_np_growth",
+            "ex_roe",
+            "ex_eps",
+            "ht_change_ratio",
+        }
+        assert expected.issubset(set(EVENT_PIT_COLUMNS))
+        assert expected.issubset(set(ALL_EXTRA_COLUMNS))
+
+    def test_fetch_computes_holder_change_and_degrades(self, monkeypatch):
+        from app.infrastructure.qlib import extra_features as ef
+
+        class _Ctx:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *exc):
+                return False
+
+        frames = {
+            "stk_holdernumber": pd.DataFrame(
+                {
+                    "ts_code": ["000001.SZ", "000001.SZ"],
+                    "dcol": ["2026-01-05", "2026-01-15"],
+                    "hn_holder_num": [100_000.0, 90_000.0],
+                }
+            ),
+            "pledge_stat": None,  # fails → degrade
+            "forecast": pd.DataFrame(
+                {
+                    "ts_code": ["000001.SZ"],
+                    "dcol": ["2026-01-08"],
+                    "fc_np_growth": [25.0],
+                }
+            ),
+            "express": None,
+            "stk_holdertrade": None,
+        }
+
+        def fake_read_sql(sql, conn, params=None):
+            for table, frame in frames.items():
+                if table in str(sql):
+                    if frame is None:
+                        raise RuntimeError("table missing")
+                    return frame
+            raise AssertionError(f"unexpected query: {str(sql)[:120]}")
+
+        monkeypatch.setattr(ef, "connection", lambda db: _Ctx())
+        monkeypatch.setattr(pd, "read_sql", fake_read_sql)
+        result = fetch_event_pit()
+        hn = result.dropna(subset=["hn_holder_num"]).sort_values("date")
+        assert len(hn) == 2
+        # Second filing: 90k vs 100k → -10%.
+        assert hn.iloc[1]["hn_holder_chg"] == pytest.approx(-0.10)
+        fc = result.dropna(subset=["fc_np_growth"]).reset_index(drop=True)
+        assert fc.loc[0, "fc_np_growth"] == pytest.approx(25.0)
+        # Failed sources present as NaN columns, no exceptions.
+        assert result["pl_pledge_ratio"].isna().all()
+        assert result["ht_change_ratio"].isna().all()
+
+    def test_attach_no_lookahead(self):
+        pit = pd.DataFrame(
+            {
+                "instrument": ["000001.SZ", "000001.SZ"],
+                "date": pd.to_datetime(["2026-01-06", "2026-01-16"]),
+                "fc_np_growth": [10.0, -20.0],
+            }
+        )
+        out = attach_event_pit(self._daily(), pit)
+        # Jan-01 row precedes the first announcement → NaN (no leak).
+        assert out.loc[0, "fc_np_growth"] != out.loc[0, "fc_np_growth"]
+        # Jan-10 sees the Jan-06 announcement, not the Jan-16 one.
+        assert out.loc[1, "fc_np_growth"] == pytest.approx(10.0)
+        # Jan-20 sees the Jan-16 announcement.
+        assert out.loc[2, "fc_np_growth"] == pytest.approx(-20.0)
+
+    def test_attach_empty_degrades_to_nan(self):
+        out = attach_event_pit(self._daily(), pd.DataFrame())
+        for col in EVENT_PIT_COLUMNS:
+            assert col in out.columns
+            assert out[col].isna().all()

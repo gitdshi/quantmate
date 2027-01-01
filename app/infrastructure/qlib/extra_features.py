@@ -9,8 +9,14 @@ Extends the price-volume world (``stock_daily`` + ``adj_factor``) with:
 * ``limit_list_d``   — limit-up/down events (streaks, seal amount, reopens)
 * ``top_inst``       — dragon-tiger institutional net buying
 * ``block_trade``    — block-trade premium vs same-day close and volume
+* ``bak_daily``      — active buy/sell imbalance, intraday swing, volume ratio
+* ``hsgt_top10``     — northbound top-10 net buying
+* ``moneyflow_dc``   — Eastmoney order-size net inflow share
 * ``fina_indicator`` — quarterly fundamentals, **point-in-time** aligned by
   announcement date (``ann_date``) so no future data leaks backward.
+* ``stk_holdernumber`` / ``pledge_stat`` / ``forecast`` / ``express`` /
+  ``stk_holdertrade`` — announced events, merged point-in-time via
+  :func:`attach_event_pit`.
 
 All extras are *best effort*: any table that is missing or empty degrades to
 NaN columns instead of failing the pipeline. ``vwap`` is computed from
@@ -69,6 +75,26 @@ EXTRA_DAILY_COLUMNS: list[str] = [
     # Block trades (block_trade joined to stock_daily close).
     "bt_premium",       # 成交均价相对当日收盘的折溢价 (负=折价)
     "bt_amount",        # 大宗成交额合计 (万元)
+    # Backup daily quotes (bak_daily): order-flow imbalance and intraday shape.
+    "bk_buy_ratio",     # 内盘占比 selling/(selling+buying)；高=主动卖压
+    "bk_swing",         # 日内振幅 (%)
+    "bk_vol_ratio",     # 量比
+    # Northbound top-10 active trades (hsgt_top10).
+    "hsgt_net_buy",     # 北向净买入合计 (万元；仅上榜个股，其余 NaN)
+    # Eastmoney order-size flow (moneyflow_dc, ~2026-06 onwards).
+    "dc_net_rate",      # 大单净流入占比 (%，规模无关)
+]
+
+# Point-in-time event columns (announced/dated, merged by announcement date
+# via merge_asof so no future data leaks backward).
+EVENT_PIT_COLUMNS: list[str] = [
+    "hn_holder_num",    # 股东户数 (stk_holdernumber, ann_date)
+    "hn_holder_chg",    # 较上次公告的户数变化率
+    "pl_pledge_ratio",  # 股权质押比例 (pledge_stat, end_date)
+    "fc_np_growth",     # 业绩预告净利润增速中值% (forecast, ann_date)
+    "ex_roe",           # 业绩快报摊薄 ROE% (express, ann_date)
+    "ex_eps",           # 业绩快报摊薄 EPS (express, ann_date)
+    "ht_change_ratio",  # 董监高增减持比例 (IN=+, DE=-；stk_holdertrade, ann_date)
 ]
 
 # Point-in-time financial columns (announced quarterly).
@@ -83,7 +109,12 @@ FINANCIAL_FIELD_MAP: dict[str, str] = {
 }
 FINANCIAL_COLUMNS: list[str] = list(FINANCIAL_FIELD_MAP.values())
 
-ALL_EXTRA_COLUMNS: list[str] = ["vwap", *EXTRA_DAILY_COLUMNS, *FINANCIAL_COLUMNS]
+ALL_EXTRA_COLUMNS: list[str] = [
+    "vwap",
+    *EXTRA_DAILY_COLUMNS,
+    *FINANCIAL_COLUMNS,
+    *EVENT_PIT_COLUMNS,
+]
 
 
 def compute_vwap(amount: pd.Series, volume: pd.Series) -> pd.Series:
@@ -125,7 +156,8 @@ def fetch_extra_daily(
     instruments: Optional[Iterable[str]] = None,
 ) -> pd.DataFrame:
     """Fetch daily extras (daily_basic / moneyflow / cyq_perf / margin /
-    limit events / dragon-tiger / block trades).
+    limit events / dragon-tiger / block trades / bak_daily / hsgt top10 /
+    moneyflow_dc).
 
     Returns a frame with columns ``[instrument, date, *EXTRA_DAILY_COLUMNS]``
     where ``instrument`` is the tushare ``ts_code``. Any source table that
@@ -221,6 +253,31 @@ def fetch_extra_daily(
                    ON b.ts_code = d.ts_code AND b.trade_date = d.trade_date
             GROUP BY b.ts_code, b.trade_date
         """,
+        # Backup daily quotes: active-buy share (tushare 内外盘), swing and
+        # volume ratio.
+        "bak_daily": f"""
+            SELECT ts_code, trade_date,
+                   selling / NULLIF(selling + buying, 0) AS bk_buy_ratio,
+                   swing AS bk_swing,
+                   vol_ratio AS bk_vol_ratio
+            FROM bak_daily
+            WHERE 1=1 {where_sql}{key_sql}
+        """,
+        # Northbound top-10 active stocks (both SH/SZ markets possible on the
+        # same day → aggregate). net_amount is in 万元.
+        "hsgt_top10": f"""
+            SELECT ts_code, trade_date, SUM(COALESCE(net_amount, 0)) AS hsgt_net_buy
+            FROM hsgt_top10
+            WHERE 1=1 {where_sql}{key_sql}
+            GROUP BY ts_code, trade_date
+        """,
+        # Eastmoney order-size flow: net inflow share is scale-free (vs the
+        # raw amounts in the classic moneyflow table).
+        "moneyflow_dc": f"""
+            SELECT ts_code, trade_date, net_amount_rate AS dc_net_rate
+            FROM moneyflow_dc
+            WHERE 1=1 {where_sql}{key_sql}
+        """,
     }
 
     frames: list[pd.DataFrame] = []
@@ -300,6 +357,158 @@ def fetch_financial_pit(
     frame = frame.rename(columns={"ts_code": "instrument", "ann_date": "date"})
     frame["date"] = pd.to_datetime(frame["date"])
     return frame.sort_values(["instrument", "date"]).reset_index(drop=True)
+
+
+def fetch_event_pit(
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    instruments: Optional[Iterable[str]] = None,
+    lookback_years: int = 3,
+) -> pd.DataFrame:
+    """Fetch point-in-time *event* features (announced/dated, irregular).
+
+    Sources (any table that fails or is empty simply contributes no columns):
+      * ``stk_holdernumber`` — shareholder count + change vs previous filing
+        (announced via ``ann_date``).
+      * ``pledge_stat`` — share pledge ratio (dated by report ``end_date``).
+      * ``forecast`` — earnings pre-announcement net-profit growth midpoint
+        (``ann_date``, strictly earlier than the income statement).
+      * ``express`` — earnings express bulletin diluted ROE / EPS.
+      * ``stk_holdertrade`` — insider holder trades; ``change_ratio`` is a
+        positive magnitude so ``in_de`` (IN/DE) supplies the sign.
+
+    Returns ``[instrument, date, *EVENT_PIT_COLUMNS]`` where ``date`` is the
+    announcement/report date, ready for :func:`attach_event_pit`.
+    """
+    params: dict = {}
+    where_tpls: list[str] = []
+    end_date = _as_date(end_date)
+    start_date = _as_date(start_date)
+    if end_date:
+        where_tpls.append("{col} <= :end")
+        params["end"] = end_date
+    if start_date:
+        # Keep older announcements so the asof merge has state at window start.
+        where_tpls.append("{col} >= :pit_start")
+        params["pit_start"] = start_date - timedelta(days=365 * max(1, lookback_years))
+    inst_sql, _ = _in_clause(instruments)
+
+    # Each entry is (date column, query template). ``{date_filter}`` is filled
+    # per table because MySQL cannot reference SELECT aliases in WHERE.
+    queries = {
+        "stk_holdernumber": (
+            "ann_date",
+            f"""
+            SELECT ts_code, ann_date AS dcol, holder_num AS hn_holder_num
+            FROM stk_holdernumber
+            WHERE ann_date IS NOT NULL {{date_filter}}{inst_sql}
+        """,
+        ),
+        "pledge_stat": (
+            "end_date",
+            f"""
+            SELECT ts_code, end_date AS dcol, pledge_ratio AS pl_pledge_ratio
+            FROM pledge_stat
+            WHERE end_date IS NOT NULL {{date_filter}}{inst_sql}
+        """,
+        ),
+        "forecast": (
+            "ann_date",
+            f"""
+            SELECT ts_code, ann_date AS dcol,
+                   (COALESCE(p_change_min, 0) + COALESCE(p_change_max, 0)) / 2 AS fc_np_growth
+            FROM forecast
+            WHERE ann_date IS NOT NULL {{date_filter}}{inst_sql}
+        """,
+        ),
+        "express": (
+            "ann_date",
+            f"""
+            SELECT ts_code, ann_date AS dcol,
+                   diluted_roe AS ex_roe, diluted_eps AS ex_eps
+            FROM express
+            WHERE ann_date IS NOT NULL {{date_filter}}{inst_sql}
+        """,
+        ),
+        "stk_holdertrade": (
+            "ann_date",
+            f"""
+            SELECT ts_code, ann_date AS dcol,
+                   change_ratio * (CASE WHEN in_de = 'IN' THEN 1 ELSE -1 END) AS ht_change_ratio
+            FROM stk_holdertrade
+            WHERE ann_date IS NOT NULL AND change_ratio IS NOT NULL {{date_filter}}{inst_sql}
+        """,
+        ),
+    }
+
+    frames: list[pd.DataFrame] = []
+    for table, (date_col, query_tpl) in queries.items():
+        date_filter = " AND ".join(p.format(col=date_col) for p in where_tpls)
+        date_sql = (" AND " + date_filter) if date_filter else ""
+        query = query_tpl.format(date_filter=date_sql)
+        try:
+            with connection("tushare") as conn:
+                frame = pd.read_sql(text(query), conn, params=params)
+        except Exception as exc:
+            logger.warning("[event-pit] %s unavailable: %s", table, exc)
+            continue
+        if frame.empty:
+            continue
+        frame = frame.rename(columns={"ts_code": "instrument", "dcol": "date"})
+        frame["date"] = pd.to_datetime(frame["date"])
+        # Shareholder-count change: pct change vs the previous filing.
+        if table == "stk_holdernumber":
+            frame = frame.sort_values(["instrument", "date"])
+            frame["hn_holder_chg"] = frame.groupby("instrument")["hn_holder_num"].pct_change()
+        frames.append(frame)
+
+    if not frames:
+        return pd.DataFrame(columns=["instrument", "date", *EVENT_PIT_COLUMNS])
+
+    out = frames[0]
+    for frame in frames[1:]:
+        out = out.merge(frame, on=["instrument", "date"], how="outer")
+
+    for col in EVENT_PIT_COLUMNS:
+        if col not in out.columns:
+            out[col] = np.nan
+    return out.sort_values(["instrument", "date"]).reset_index(drop=True)
+
+
+def attach_event_pit(price_df: pd.DataFrame, pit_df: pd.DataFrame) -> pd.DataFrame:
+    """Point-in-time merge of event features onto a daily price frame.
+
+    Same contract as :func:`attach_financial_pit`: each daily row receives the
+    most recent **already announced** event for its instrument.
+    """
+    out = price_df.copy()
+    out["date"] = pd.to_datetime(out["date"])
+    if pit_df is None or pit_df.empty:
+        for col in EVENT_PIT_COLUMNS:
+            out[col] = np.nan
+        return out
+
+    pit = pit_df.copy()
+    pit["date"] = pd.to_datetime(pit["date"])
+    for col in EVENT_PIT_COLUMNS:
+        if col not in pit.columns:
+            pit[col] = np.nan
+
+    left = out[["instrument", "date"]].sort_values("date").reset_index(drop=True)
+    right = pit[["instrument", "date", *EVENT_PIT_COLUMNS]].sort_values("date").reset_index(drop=True)
+    merged = pd.merge_asof(
+        left,
+        right,
+        on="date",
+        by="instrument",
+        direction="backward",
+        allow_exact_matches=True,
+    )
+    merged = merged.set_index(["instrument", "date"])
+    out = out.set_index(["instrument", "date"])
+    for col in EVENT_PIT_COLUMNS:
+        out[col] = merged[col]
+    return out.reset_index()
 
 
 def attach_extra_daily(price_df: pd.DataFrame, extras_df: pd.DataFrame) -> pd.DataFrame:

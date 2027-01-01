@@ -354,12 +354,15 @@ def convert_to_qlib_format(
         logger.warning("[qlib-converter] No data found to convert")
         return {"instrument_count": 0, "status": "empty"}
 
-    # Attach extras: valuation/liquidity, moneyflow, chip distribution and
-    # point-in-time fundamentals (SPEC: "use all tushare data for mining").
+    # Attach extras: valuation/liquidity, moneyflow, chip distribution, margin
+    # and sentiment events, point-in-time fundamentals (SPEC: "use all tushare
+    # data for mining").
     from app.infrastructure.qlib.extra_features import (
         ALL_EXTRA_COLUMNS,
+        attach_event_pit,
         attach_extra_daily,
         attach_financial_pit,
+        fetch_event_pit,
         fetch_extra_daily,
         fetch_financial_pit,
     )
@@ -377,6 +380,12 @@ def convert_to_qlib_format(
         pit = pit.copy()
         pit["instrument"] = pit["instrument"].apply(_ts_code_to_qlib_instrument)
     df = attach_financial_pit(df, pit)
+
+    events = fetch_event_pit(start_date, end_date)
+    if not events.empty:
+        events = events.copy()
+        events["instrument"] = events["instrument"].apply(_ts_code_to_qlib_instrument)
+    df = attach_event_pit(df, events)
 
     instrument_count = df["instrument"].nunique()
     date_min = df["date"].min()

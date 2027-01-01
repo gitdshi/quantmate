@@ -829,9 +829,11 @@ def fetch_ohlcv(
     # Extra features (vwap / valuation / moneyflow / chips / PIT fundamentals)
     # so custom expressions share the same field set as the Qlib store.
     from app.infrastructure.qlib.extra_features import (
+        attach_event_pit,
         attach_extra_daily,
         attach_financial_pit,
         compute_vwap,
+        fetch_event_pit,
         fetch_extra_daily,
         fetch_financial_pit,
     )
@@ -842,6 +844,8 @@ def fetch_ohlcv(
         df = attach_extra_daily(df, extras)
         pit = fetch_financial_pit(start_date, end_date, instruments=instruments)
         df = attach_financial_pit(df, pit)
+        events = fetch_event_pit(start_date, end_date, instruments=instruments)
+        df = attach_event_pit(df, events)
     except Exception:
         logger.warning(
             "[factor-engine] extra feature merge failed; continuing with price-volume only",
