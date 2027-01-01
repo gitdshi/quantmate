@@ -41,6 +41,9 @@ class Policies:
     turnover_cap: float
     top_n_factor: int
     max_position_pct: float
+    # Portfolio turnover control: max names replaced per day in the target
+    # book (0 disables the cap). 1 of 10 ≈ 10% one-way daily turnover.
+    max_daily_replacements: int
 
     max_drawdown_stop_pct: float
     sharpe_floor: float
@@ -95,7 +98,12 @@ class Policies:
             corr_threshold=get_runtime_float(env_keys="AUTOPILOT_CORR_THRESHOLD", db_key=f"{_DB_KEY_PREFIX}.corr_threshold", default=0.7),
             turnover_cap=get_runtime_float(env_keys="AUTOPILOT_TURNOVER_CAP", db_key=f"{_DB_KEY_PREFIX}.turnover_cap", default=0.5),
             top_n_factor=get_runtime_int(env_keys="AUTOPILOT_TOP_N_FACTOR", db_key=f"{_DB_KEY_PREFIX}.top_n_factor", default=10),
-            max_position_pct=get_runtime_float(env_keys="AUTOPILOT_MAX_POSITION_PCT", db_key=f"{_DB_KEY_PREFIX}.max_position_pct", default=0.1),
+            max_position_pct=get_runtime_float(env_keys="AUTOPILOT_MAX_POSITION_PCT", db_key=f"{_DB_KEY_PREFIX}.max_position_pct", default=0.05),
+            max_daily_replacements=get_runtime_int(
+                env_keys="AUTOPILOT_MAX_DAILY_REPLACEMENTS",
+                db_key=f"{_DB_KEY_PREFIX}.max_daily_replacements",
+                default=1,
+            ),
             max_drawdown_stop_pct=get_runtime_float(env_keys="AUTOPILOT_MAX_DRAWDOWN_STOP_PCT", db_key=f"{_DB_KEY_PREFIX}.max_drawdown_stop_pct", default=15.0),
             sharpe_floor=get_runtime_float(env_keys="AUTOPILOT_SHARPE_FLOOR", db_key=f"{_DB_KEY_PREFIX}.sharpe_floor", default=0.0),
             sharpe_floor_days=get_runtime_int(env_keys="AUTOPILOT_SHARPE_FLOOR_DAYS", db_key=f"{_DB_KEY_PREFIX}.sharpe_floor_days", default=3),

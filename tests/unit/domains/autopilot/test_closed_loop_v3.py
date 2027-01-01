@@ -21,6 +21,7 @@ def _policies(**overrides) -> Policies:
         "turnover_cap": 0.5,
         "top_n_factor": 10,
         "max_position_pct": 0.1,
+        "max_daily_replacements": 1,
         "max_drawdown_stop_pct": 15.0,
         "sharpe_floor": 0.0,
         "sharpe_floor_days": 3,

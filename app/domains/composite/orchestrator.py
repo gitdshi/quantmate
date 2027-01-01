@@ -247,9 +247,11 @@ class TradingRunner(ComponentRunner):
         Config-based signal generation supports:
         - ``hold_days``: sell after N days
         - ``buy_all``: buy all universe symbols not in position
+        - ``max_daily_replacements``: cap the number of names replaced per day
         """
         signals: List[Dict[str, Any]] = []
         target_set: set[str] = set()
+        capped_exits: Optional[set[str]] = None
 
         factor_expression = str(self.config.get("factor_expression") or "").strip()
         if factor_expression and universe:
@@ -274,9 +276,32 @@ class TradingRunner(ComponentRunner):
             target_set = set(target_symbols)
             total_targets = max(len(target_symbols), 1)
 
-            for index, symbol in enumerate(target_symbols, start=1):
-                if symbol in positions:
-                    continue
+            buy_symbols = [s for s in target_symbols if s not in positions]
+
+            # Turnover control: a top-N factor portfolio re-ranks almost every
+            # day and at A-share round-trip costs that churn eats the entire
+            # gross alpha. When ``max_daily_replacements`` is configured, only
+            # the worst-ranked dropouts are sold (up to the cap) and the same
+            # number of best-ranked entrants is bought; the rest of the book
+            # keeps running. Free slots (e.g. first entry or a flat book) are
+            # always filled.
+            max_replacements = _config_int(self.config, "max_daily_replacements", 0)
+            if max_replacements > 0 and positions:
+                rank_index = {s: i for i, s in enumerate(ranked_symbols)}
+                exits = sorted(
+                    (s for s in positions if s not in target_set),
+                    key=lambda s: rank_index.get(s, len(ranked_symbols)),
+                    reverse=True,
+                )
+                sells = exits[:max_replacements]
+                entries = [s for s in target_symbols if s not in positions]
+                free_slots = max(0, len(target_symbols) - (len(positions) - len(sells)))
+                n_buys = min(len(entries), max(len(sells), min(free_slots, max_replacements)))
+                buy_symbols = entries[:n_buys]
+                capped_exits = set(sells)
+
+            for symbol in buy_symbols:
+                index = target_symbols.index(symbol) + 1
                 signals.append(
                     {
                         "symbol": symbol,
@@ -317,18 +342,22 @@ class TradingRunner(ComponentRunner):
 
         # Unified exit rule: positions that dropped out of the target set are
         # sold regardless of the signal mode (factor-ranked or buy_all). Without
-        # this, buy_all deployments accumulate positions forever.
+        # this, buy_all deployments accumulate positions forever. With a
+        # turnover cap only the capped exit list is sold; the rest is kept.
         if self.config.get("close_on_universe_exit", True):
-            for symbol in positions:
-                if symbol not in target_set:
-                    signals.append(
-                        {
-                            "symbol": symbol,
-                            "direction": "sell",
-                            "strength": 1.0,
-                            "reason": f"universe_exit({self.name})",
-                        }
-                    )
+            if capped_exits is not None:
+                exit_symbols = [symbol for symbol in positions if symbol in capped_exits]
+            else:
+                exit_symbols = [symbol for symbol in positions if symbol not in target_set]
+            for symbol in exit_symbols:
+                signals.append(
+                    {
+                        "symbol": symbol,
+                        "direction": "sell",
+                        "strength": 1.0,
+                        "reason": f"universe_exit({self.name})",
+                    }
+                )
 
         return signals
 
@@ -360,75 +389,100 @@ class RiskRunner(ComponentRunner):
             px = prices.get(sym, pos_info.get("avg_cost", 0))
             portfolio_value += px * pos_info.get("quantity", 0)
 
-        orders: List[Order] = []
-        current_count = len(positions)
-
         # Budget tracking: buy orders must fit into the available cash.
         # Without this cap, orders sized off total portfolio value keep
         # exceeding the cash balance and get dropped on insufficient
         # funds, deadlocking the deployment (no buys, no sells, forever).
         remaining_cash = max(float(cash or 0.0), 0.0)
+        current_count = len(positions)
 
-        # Stop-loss sell signals
+        sell_orders: List[Order] = []
+        buy_orders: List[Order] = []
+        sold: set[str] = set()
+
+        # Stop-loss sell signals first (they free cash and position slots).
         if stop_loss_pct:
             for sym, pos_info in positions.items():
                 avg_cost = pos_info.get("avg_cost", 0)
                 px = prices.get(sym, avg_cost)
                 if avg_cost > 0 and px < avg_cost * (1 - stop_loss_pct):
-                    orders.append(
+                    quantity = pos_info.get("quantity", 0)
+                    sell_orders.append(
                         Order(
                             symbol=sym,
                             direction="sell",
-                            quantity=pos_info.get("quantity", 0),
+                            quantity=quantity,
                             price=px,
                             reason=f"stop_loss({self.name}, {stop_loss_pct:.0%})",
                         )
                     )
+                    sold.add(sym)
+                    current_count -= 1
+                    # Credit proceeds net of execution slippage / fees; the
+                    # backtest engine applies those at fill time.
+                    remaining_cash += float(quantity or 0) * float(px or 0) * 0.997
 
+        # Process sells before buys: the proceeds and freed slots from today's
+        # exits fund today's entries. Sizing buys against pre-sale cash left a
+        # chunk of the book permanently in cash (~44% idle in a 10-name book
+        # where ~4 names rotate daily).
+        buy_signals: List[Dict[str, Any]] = []
         for sig in signals:
             sym = sig["symbol"]
             direction = sig["direction"]
             px = prices.get(sym, 0)
-            if direction == "buy" and px <= 0:
-                continue
-            # Sells pass through even without a price (quantity comes from the
-            # position) so the executor records a visible no-price rejection
-            # instead of the order silently disappearing here.
-
-            if direction == "buy":
-                if current_count >= max_total:
-                    continue  # max positions reached
-                # Size: allocate max_pos_pct of portfolio, capped by the
-                # cash still available so the order can actually fill.
-                alloc = min(portfolio_value * max_pos_pct, remaining_cash)
-                quantity = int(alloc / px) if px > 0 else 0
-                if quantity > 0:
-                    orders.append(
-                        Order(
-                            symbol=sym,
-                            direction="buy",
-                            quantity=quantity,
-                            price=px,
-                            reason=sig.get("reason", ""),
-                        )
-                    )
-                    current_count += 1
-                    remaining_cash -= quantity * px
-
-            elif direction == "sell":
+            if direction == "sell":
+                # Sells pass through even without a price (quantity comes from
+                # the position) so the executor records a visible no-price
+                # rejection instead of the order silently disappearing here.
                 pos_info = positions.get(sym)
-                if pos_info and pos_info.get("quantity", 0) > 0:
-                    orders.append(
-                        Order(
-                            symbol=sym,
-                            direction="sell",
-                            quantity=pos_info["quantity"],
-                            price=px,
-                            reason=sig.get("reason", ""),
-                        )
+                if sym in sold or not pos_info:
+                    continue
+                quantity = pos_info.get("quantity", 0)
+                if quantity <= 0:
+                    continue
+                sell_orders.append(
+                    Order(
+                        symbol=sym,
+                        direction="sell",
+                        quantity=quantity,
+                        price=px,
+                        reason=sig.get("reason", ""),
                     )
+                )
+                sold.add(sym)
+                current_count -= 1
+                remaining_cash += float(quantity) * float(px or 0) * 0.997
+            elif direction == "buy":
+                if px <= 0:
+                    continue
+                buy_signals.append(sig)
 
-        return orders
+        for sig in buy_signals:
+            sym = sig["symbol"]
+            px = prices.get(sym, 0)
+            if current_count >= max_total:
+                continue  # max positions reached
+            # Size: allocate max_pos_pct of portfolio, capped by the cash still
+            # available so the order can actually fill. Sizing exactly to cash
+            # leaves no headroom for the slippage/commission applied at fill
+            # time, and the buy would be rejected for insufficient funds.
+            alloc = min(portfolio_value * max_pos_pct, remaining_cash * 0.999)
+            quantity = int(alloc / px) if px > 0 else 0
+            if quantity > 0:
+                buy_orders.append(
+                    Order(
+                        symbol=sym,
+                        direction="buy",
+                        quantity=quantity,
+                        price=px,
+                        reason=sig.get("reason", ""),
+                    )
+                )
+                current_count += 1
+                remaining_cash -= quantity * px
+
+        return sell_orders + buy_orders
 
 
 class CompositeStrategyOrchestrator:

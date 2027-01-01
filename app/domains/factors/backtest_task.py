@@ -171,6 +171,7 @@ def _build_factor_components(expression: str, instruments: list[str], profile: d
                 "direction": direction,
                 "top_n": top_n,
                 "close_on_universe_exit": True,
+                "max_daily_replacements": max(0, int(profile.get("max_daily_replacements") or 0)),
             },
         }
     ]

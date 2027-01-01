@@ -40,6 +40,7 @@ from app.domains.autopilot.attribution import (
 from app.domains.autopilot.dao.autopilot_dao import AutopilotDao
 from app.domains.autopilot.decision_engine import evaluate_performance, select_factors
 from app.domains.autopilot.deploy_bridge import (
+    STOP_LOSS_PCT,
     build_composite_strategy,
     build_combined_expression,
     deploy,
@@ -578,6 +579,11 @@ class AutopilotOrchestrator:
                 "expression": expression,
                 "universe": {"preset": policies.universe},
                 "top_n": policies.top_n_factor,
+                # Mirror the live deployment config (deploy_bridge) so the
+                # backtest evidence describes the product that will run.
+                "max_position_pct": policies.max_position_pct,
+                "max_daily_replacements": policies.max_daily_replacements,
+                "stop_loss_pct": STOP_LOSS_PCT,
                 "forward_periods": 1,
                 "market_constraints": {
                     "t_plus_one": True,

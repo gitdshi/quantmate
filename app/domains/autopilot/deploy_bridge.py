@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 _UNIVERSE_SUBTYPE = "index_constituents"
 _TRADING_SUBTYPE = "multi_factor_alpha"
 _RISK_SUBTYPE = "position_limits"
+# Single-position stop-loss protected by the live deployment. The research
+# backtest must use the same value so its evidence describes the product.
+STOP_LOSS_PCT = 0.05
 
 
 def _factor_expression(factor: Dict[str, Any]) -> str:
@@ -85,6 +88,7 @@ def build_composite_strategy(
             "direction": 1.0,
             "top_n": max(1, policies.top_n_factor),
             "close_on_universe_exit": True,
+            "max_daily_replacements": max(0, int(policies.max_daily_replacements or 0)),
             # Persist the exact factor mix so live attribution / feedback can
             # map back to individual factors (SPEC-V2-003/007).
             "factors": [
@@ -111,7 +115,7 @@ def build_composite_strategy(
         config={
             "max_total_positions": max(1, policies.top_n_factor),
             "max_position_pct": policies.max_position_pct,
-            "stop_loss_pct": 0.05,
+            "stop_loss_pct": STOP_LOSS_PCT,
         },
         parameters={},
     )

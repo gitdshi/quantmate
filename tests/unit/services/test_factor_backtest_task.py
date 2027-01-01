@@ -96,3 +96,23 @@ def test_run_factor_backtest_task_success(
     assert result["status"] == "completed"
     assert MockHistoryDao.return_value.upsert_history.call_count == 2
     assert MockHistoryDao.return_value.upsert_history.call_args_list[-1].kwargs["status"] == "completed"
+
+def test_build_factor_components_wires_turnover_cap_and_position_sizing():
+    from app.domains.factors.backtest_task import _build_factor_components
+
+    universe_c, trading_c, risk_c, top_n, direction = _build_factor_components(
+        "close",
+        ["000001.SZ", "000002.SZ", "000003.SZ"],
+        {
+            "top_n": 2,
+            "max_daily_replacements": 1,
+            "max_position_pct": 0.05,
+            "stop_loss_pct": 0.05,
+        },
+    )
+    assert top_n == 2 and direction == 1.0
+    assert trading_c[0]["config"]["max_daily_replacements"] == 1
+    assert trading_c[0]["config"]["top_n"] == 2
+    assert risk_c[0]["config"]["max_position_pct"] == 0.05
+    assert risk_c[0]["config"]["max_total_positions"] == 2
+    assert risk_c[0]["config"]["stop_loss_pct"] == 0.05

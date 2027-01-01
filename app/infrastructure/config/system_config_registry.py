@@ -637,8 +637,17 @@ DB_SYSTEM_CONFIG_DEFINITIONS: tuple[SystemConfigDefinition, ...] = (
         label="Max position pct",
         description="Maximum single-position weight during automatic deployment.",
         value_type="float",
-        default_value="0.1",
+        default_value="0.05",
         legacy_env_keys="AUTOPILOT_MAX_POSITION_PCT",
+    ),
+    _cfg(
+        "autopilot.max_daily_replacements",
+        category="autopilot",
+        label="Max daily replacements",
+        description="Maximum number of portfolio names replaced per day in automatic deployment (0 disables the cap).",
+        value_type="int",
+        default_value="1",
+        legacy_env_keys="AUTOPILOT_MAX_DAILY_REPLACEMENTS",
     ),
     _cfg(
         "autopilot.max_drawdown_stop_pct",

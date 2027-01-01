@@ -31,7 +31,7 @@ class MarketConstraints:
     price_limit_pct: float = 0.10  # 10% daily price limit
     slippage_bps: float = 5.0  # 5 basis points slippage
     commission_rate: float = 0.0003  # 0.03% commission
-    stamp_tax_rate: float = 0.001  # 0.1% stamp tax (sell only)
+    stamp_tax_rate: float = 0.0005  # 0.05% stamp duty, sell side (A-share rate since 2023-08-28)
     min_commission: float = 5.0  # minimum commission per trade
 
     @classmethod
@@ -44,7 +44,7 @@ class MarketConstraints:
             price_limit_pct=cfg.get("price_limit_pct", 0.10),
             slippage_bps=cfg.get("slippage_bps", 5.0),
             commission_rate=cfg.get("commission_rate", 0.0003),
-            stamp_tax_rate=cfg.get("stamp_tax_rate", 0.001),
+            stamp_tax_rate=cfg.get("stamp_tax_rate", 0.0005),
             min_commission=cfg.get("min_commission", 5.0),
         )
 

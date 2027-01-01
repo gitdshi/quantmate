@@ -80,8 +80,9 @@ def test_buy_sizing_caps_allocation_to_available_cash():
     )
     # Before the fix the alloc was portfolio_value * 0.1 ≈ 96.8k and the
     # order was dropped downstream on insufficient funds (deadlock).
+    # The 0.1% headroom keeps the fill affordable after slippage/commission.
     assert len(orders) == 1
-    assert orders[0].quantity == int(4_977.0 / 10.32)  # 482 shares, cash-affordable
+    assert orders[0].quantity == int(4_977.0 * 0.999 / 10.32)  # 481 shares, cash-affordable
 
 
 def test_buy_sizing_skips_orders_when_cash_exhausted():
@@ -207,3 +208,114 @@ def test_lot_size_buys_still_round_to_lots():
     ]
     result = mc.apply_lot_size(orders)
     assert [(o.symbol, o.quantity) for o in result] == [("AAA", 100)]
+
+# ── Turnover cap + sells-before-buys cash recycling (cost-aware sizing) ────
+
+
+def _cap_orchestrator(max_daily_replacements: int):
+    return CompositeStrategyOrchestrator(
+        universe_components=[
+            {
+                "layer": "universe",
+                "name": "u",
+                "config": {"symbols": ["AAA", "BBB", "CCC", "DDD"]},
+            }
+        ],
+        trading_components=[
+            {
+                "layer": "trading",
+                "name": "factor_trade",
+                "config": {
+                    "factor_expression": "close",
+                    "direction": 1.0,
+                    "top_n": 2,
+                    "close_on_universe_exit": True,
+                    "max_daily_replacements": max_daily_replacements,
+                },
+            }
+        ],
+        risk_components=[],
+    )
+
+
+def _cap_market_data():
+    # Ranks today: AAA(40) > BBB(30) > CCC(20) > DDD(10); target top-2 = AAA, BBB.
+    return {
+        "AAA": {"open": 40.0, "high": 40.0, "low": 40.0, "close": 40.0, "volume": 100.0},
+        "BBB": {"open": 30.0, "high": 30.0, "low": 30.0, "close": 30.0, "volume": 100.0},
+        "CCC": {"open": 20.0, "high": 20.0, "low": 20.0, "close": 20.0, "volume": 100.0},
+        "DDD": {"open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 100.0},
+    }
+
+
+def _cap_positions():
+    # BBB is still a target; CCC (rank 2) and DDD (rank 3) dropped out.
+    return {
+        "BBB": {"quantity": 100, "avg_cost": 30.0, "held_days": 2},
+        "CCC": {"quantity": 100, "avg_cost": 20.0, "held_days": 2},
+        "DDD": {"quantity": 100, "avg_cost": 10.0, "held_days": 2},
+    }
+
+
+def test_turnover_cap_limits_daily_replacements():
+    orchestrator = _cap_orchestrator(max_daily_replacements=1)
+    orders = orchestrator.run_day(
+        trading_day="2025-01-03",
+        all_symbols=["AAA", "BBB", "CCC", "DDD"],
+        market_data=_cap_market_data(),
+        prices={"AAA": 40.0, "BBB": 30.0, "CCC": 20.0, "DDD": 10.0},
+        cash=0.0,
+        positions=_cap_positions(),
+    )
+    pairs = {(o.symbol, o.direction) for o in orders}
+    # Only the worst-ranked dropout (DDD) is replaced by the best entrant (AAA).
+    assert pairs == {("AAA", "buy"), ("DDD", "sell")}
+
+
+def test_without_turnover_cap_every_dropout_sells():
+    orchestrator = _cap_orchestrator(max_daily_replacements=0)
+    orders = orchestrator.run_day(
+        trading_day="2025-01-03",
+        all_symbols=["AAA", "BBB", "CCC", "DDD"],
+        market_data=_cap_market_data(),
+        prices={"AAA": 40.0, "BBB": 30.0, "CCC": 20.0, "DDD": 10.0},
+        cash=0.0,
+        positions=_cap_positions(),
+    )
+    pairs = {(o.symbol, o.direction) for o in orders}
+    assert pairs == {("AAA", "buy"), ("CCC", "sell"), ("DDD", "sell")}
+
+
+def test_risk_runner_reinvests_sell_proceeds_same_day():
+    runner = RiskRunner(
+        {
+            "layer": "risk",
+            "name": "risk",
+            "config": {"max_position_pct": 0.1, "max_total_positions": 10},
+        }
+    )
+    orders = runner.filter_and_size(
+        signals=[
+            # Sell signal before buy signal in the raw stream on purpose.
+            {"symbol": "AAA", "direction": "sell", "strength": 1.0, "reason": "universe_exit(t)"},
+            {"symbol": "BBB", "direction": "buy", "strength": 1.0, "reason": "factor_rank(t)"},
+        ],
+        cash=0.0,  # fully invested: buys used to be skipped, then cash sat idle
+        positions={"AAA": {"quantity": 1000, "avg_cost": 10.0}},
+        prices={"AAA": 10.0, "BBB": 20.0},
+    )
+    assert [o.direction for o in orders] == ["sell", "buy"]
+    assert orders[0].symbol == "AAA" and orders[0].quantity == 1000
+    # Proceeds (10_000) freed a slot, and buy sizing sees the portfolio value
+    # (10_000 * 0.1 = 1_000) funded by the same-day sale.
+    buy = orders[1]
+    assert buy.symbol == "BBB" and buy.quantity == 50
+
+
+def test_stamp_duty_rate_matches_current_a_share_rule():
+    from app.domains.composite.market_constraints import MarketConstraints
+
+    mc = MarketConstraints()
+    assert mc.stamp_tax_rate == 0.0005
+    # 100k sell: 0.03% commission (30) + 0.05% stamp duty (50) = 80.
+    assert mc.calculate_commission(100_000.0, "sell") == 80.0
