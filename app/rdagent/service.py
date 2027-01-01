@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -49,13 +50,17 @@ _OLLAMA_EMBEDDING_MODEL = "ollama/nomic-embed-text:latest"
 _TIMEOUT_PER_ITERATION_SECONDS = int(os.getenv("RDAGENT_TIMEOUT_PER_ITERATION_SECONDS", "1800"))
 _IDLE_TIMEOUT_SECONDS = int(os.getenv("RDAGENT_IDLE_TIMEOUT_SECONDS", "300"))
 _OLLAMA_IDLE_TIMEOUT_SECONDS = int(os.getenv("RDAGENT_OLLAMA_IDLE_TIMEOUT_SECONDS", "900"))
-_SEEDED_FACTOR_COLUMNS = {
-    "$open": [10.0, 11.2, 10.8, 11.5],
-    "$high": [10.4, 11.5, 11.1, 11.8],
-    "$low": [9.8, 10.9, 10.6, 11.1],
-    "$close": [10.2, 11.3, 10.9, 11.7],
-    "$volume": [1_000_000, 1_050_000, 980_000, 1_120_000],
-    "$vwap": [10.1, 11.25, 10.85, 11.6],
+# 60 business days gives 20d/60d rolling windows finite values during CoSTEER
+# coding feedback. With only 2-4 seed rows, every rolling-window factor failed
+# validation as 100% NaN and RD-Agent spun for tens of minutes per iteration.
+_SEED_DATES = pd.bdate_range("2024-01-02", periods=60)
+_SEEDED_FACTOR_BASE = {
+    "$open": 10.0,
+    "$high": 10.4,
+    "$low": 9.8,
+    "$close": 10.2,
+    "$volume": 1_000_000.0,
+    "$vwap": 10.1,
 }
 # Plausible synthetic magnitudes for the extended schema columns (semantics
 # documented in app/infrastructure/qlib/extra_columns.py). Values are varied
@@ -217,7 +222,7 @@ def _resolve_relative_run_path(run_dir: Path, configured_path: str) -> Path:
 
 
 def _build_seed_factor_frame(debug: bool) -> pd.DataFrame:
-    dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
+    dates = _SEED_DATES
     instruments = ["SH600000"] if debug else ["SH600000", "SZ000001"]
     index = pd.MultiIndex.from_product(
         [dates, instruments],
@@ -225,13 +230,16 @@ def _build_seed_factor_frame(debug: bool) -> pd.DataFrame:
     )
 
     row_count = len(index)
+    # Deterministic per-date / per-instrument variation so rolling windows and
+    # cross-sectional factor code see finite, non-constant inputs.
+    variation = [
+        1.0 + 0.06 * math.sin((d + inst_idx * 7) / 3.0) + 0.0015 * d
+        for d in range(len(dates))
+        for inst_idx in range(len(instruments))
+    ]
     data: dict[str, list[float]] = {
-        column: values[:row_count]
-        for column, values in _SEEDED_FACTOR_COLUMNS.items()
+        column: [base * v for v in variation] for column, base in _SEEDED_FACTOR_BASE.items()
     }
-    # Deterministic per-row variation so rolling/window arithmetic in
-    # generated factor code sees non-constant inputs.
-    variation = [1.0, 1.03, 0.97, 1.05][:row_count]
     for column in ALL_EXTRA_COLUMNS:
         if column == "vwap":
             # Already seeded as the $vwap price-volume column above.

@@ -213,6 +213,12 @@ def test_build_seed_factor_frame_shapes():
     assert list(full_df.index.names) == ["datetime", "instrument"]
     assert "$close" in full_df.columns
     assert debug_df.index.get_level_values("instrument").nunique() == 1
+    # 60 business days so 20d/60d rolling-window factors have finite values
+    # during CoSTEER coding feedback (a 2-row seed caused repeated NaN loops).
+    assert full_df.index.get_level_values("datetime").nunique() >= 60
+    assert debug_df.index.get_level_values("datetime").nunique() >= 60
+    assert full_df["$close"].nunique() > 50
+    assert debug_df["$close"].nunique() > 50
 
 
 def test_build_seed_factor_frame_includes_extended_schema():
