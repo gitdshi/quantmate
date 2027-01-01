@@ -23,6 +23,35 @@ from app.infrastructure.db.connections import connection
 
 logger = logging.getLogger(__name__)
 
+# Screening all RD-Agent discovered factors reuses the same date window for
+# every expression. Loading the full Qlib frame per factor (2.64M rows x 48
+# columns) made the auto-triggered pipeline take hours and block the rdagent
+# queue. Cache one evaluation context per process instead.
+_EVAL_CONTEXT_CACHE: Dict[tuple[date, date], tuple[Any, Any]] = {}
+
+
+def _load_eval_context(sd: date, ed: date) -> tuple[Any, Any]:
+    key = (sd, ed)
+    cached = _EVAL_CONTEXT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from app.domains.factors.expression_engine import (
+        augment_factor_eval_ohlcv,
+        compute_forward_returns,
+        fetch_ohlcv,
+    )
+
+    ohlcv = fetch_ohlcv(start_date=sd, end_date=ed, instruments=None)
+    context = (
+        (augment_factor_eval_ohlcv(ohlcv), compute_forward_returns(ohlcv, periods=1))
+        if not ohlcv.empty
+        else (None, None)
+    )
+    _EVAL_CONTEXT_CACHE.clear()
+    _EVAL_CONTEXT_CACHE[key] = context
+    return context
+
 
 def run_factor_mining_pipeline(
     *,
@@ -243,22 +272,16 @@ def _evaluate_factor(
     """Evaluate a single factor expression and return metrics dict."""
     from app.domains.factors.expression_engine import (
         compute_factor_metrics,
-        compute_forward_returns,
         compute_custom_factor,
-        augment_factor_eval_ohlcv,
-        fetch_ohlcv,
     )
     from app.domains.factors.factor_screening import normalize_factor_expression
 
     sd = start_date or date(2023, 1, 1)
     ed = end_date or date(2024, 12, 31)
 
-    ohlcv = fetch_ohlcv(start_date=sd, end_date=ed, instruments=None)
-    if ohlcv.empty:
+    eval_ohlcv, fwd_returns = _load_eval_context(sd, ed)
+    if eval_ohlcv is None:
         return {"ic_mean": 0.0, "rank_ir": 0.0, "coverage": 0.0}
-
-    eval_ohlcv = augment_factor_eval_ohlcv(ohlcv)
-    fwd_returns = compute_forward_returns(ohlcv, periods=1)
 
     try:
         fv = compute_custom_factor(factor_expr, eval_ohlcv)
