@@ -152,6 +152,27 @@ def _quantmate_read_hdf(path_or_buf, key=None, *args, **kwargs):
 
 
 pd.read_hdf = _quantmate_read_hdf
+
+# RD-Agent embeds full code-feedback strings for CoSTEER knowledge retrieval.
+# Local Ollama's embedding model (8192 tokens) rejects long traces; cap each
+# input and degrade to zero similarity instead of failing the whole run.
+try:
+    import rdagent.oai.llm_utils as _qm_llm_utils
+
+    _qm_original_embed_dist = _qm_llm_utils.calculate_embedding_distance_between_str_list
+
+    def _qm_safe_embed_dist(source_str_list, target_str_list):
+        max_chars = 6000
+        src = [str(s)[:max_chars] for s in source_str_list]
+        tgt = [str(s)[:max_chars] for s in target_str_list]
+        try:
+            return _qm_original_embed_dist(src, tgt)
+        except Exception:
+            return [[0.0] * len(tgt) for _ in src]
+
+    _qm_llm_utils.calculate_embedding_distance_between_str_list = _qm_safe_embed_dist
+except Exception:
+    pass
 """.lstrip()
 _FACTOR_IMPLEMENTATION_GUIDANCE = """
 

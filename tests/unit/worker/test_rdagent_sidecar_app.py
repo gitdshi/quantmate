@@ -341,6 +341,42 @@ def test_sitecustomize_falls_back_to_default_hdf_key(tmp_path, monkeypatch):
     pd.testing.assert_frame_equal(reloaded, frame)
 
 
+def test_sitecustomize_truncates_embedding_inputs_and_degrades_on_error(monkeypatch):
+    import sys
+    import types
+
+    module = _load_sidecar_module()
+    seen = {"lengths": []}
+
+    def original_embed_dist(source_str_list, target_str_list):
+        seen["lengths"].extend(len(s) for s in source_str_list + target_str_list)
+        if max(seen["lengths"]) > 6000:
+            raise AssertionError("embedding input was not truncated")
+        if "boom" in target_str_list:
+            raise RuntimeError("embedding backend unavailable")
+        return [[0.5] for _ in source_str_list]
+
+    llm_utils = types.ModuleType("rdagent.oai.llm_utils")
+    llm_utils.calculate_embedding_distance_between_str_list = original_embed_dist
+    oai = types.ModuleType("rdagent.oai")
+    oai.llm_utils = llm_utils
+    rdagent = types.ModuleType("rdagent")
+    rdagent.oai = oai
+    for name, fake in (
+        ("rdagent", rdagent),
+        ("rdagent.oai", oai),
+        ("rdagent.oai.llm_utils", llm_utils),
+    ):
+        monkeypatch.setitem(sys.modules, name, fake)
+
+    exec(module._build_sitecustomize_content(), {})
+    safe_dist = llm_utils.calculate_embedding_distance_between_str_list
+
+    assert safe_dist(["x" * 50_000], ["y" * 50_000]) == [[0.5]]
+    assert max(seen["lengths"]) == 6000
+    assert safe_dist(["a"], ["boom"]) == [[0.0]]
+
+
 def test_build_prompt_context_appends_factor_io_guidance():
     module = _load_sidecar_module()
 
