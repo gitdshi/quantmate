@@ -5,6 +5,10 @@ Extends the price-volume world (``stock_daily`` + ``adj_factor``) with:
 * ``daily_basic``    — valuation / liquidity (turnover, PE/PB, market caps)
 * ``moneyflow``      — order-size net inflows (small / main / total)
 * ``cyq_perf``       — chip distribution (winner rate, cost width)
+* ``margin_detail``  — margin balances/flows relative to free-float cap
+* ``limit_list_d``   — limit-up/down events (streaks, seal amount, reopens)
+* ``top_inst``       — dragon-tiger institutional net buying
+* ``block_trade``    — block-trade premium vs same-day close and volume
 * ``fina_indicator`` — quarterly fundamentals, **point-in-time** aligned by
   announcement date (``ann_date``) so no future data leaks backward.
 
@@ -50,6 +54,21 @@ EXTRA_DAILY_COLUMNS: list[str] = [
     "mf_small_net",
     "cyq_winner_rate",
     "cyq_width",
+    # Margin trading (margin_detail, joined to daily_basic for market cap):
+    # leverage / sentiment factors.
+    "mgn_rzye_ratio",   # 融资余额 / 流通市值
+    "mgn_netbuy",       # 融资净买入 (rzmre - rzche, 元)
+    "mgn_short_ratio",  # 融券余额 / 流通市值
+    # Limit-up/down events (limit_list_d). Sparse: only on event days,
+    # missing days become NaN (absence == no limit event that day).
+    "limit_times",      # 连板数 (涨停日 >0)
+    "limit_fd_amount",  # 封单资金 (万元)
+    "limit_open_times", # 开板次数
+    # Dragon-tiger list institutional net buying (top_inst, 元; event days).
+    "inst_net_buy",
+    # Block trades (block_trade joined to stock_daily close).
+    "bt_premium",       # 成交均价相对当日收盘的折溢价 (负=折价)
+    "bt_amount",        # 大宗成交额合计 (万元)
 ]
 
 # Point-in-time financial columns (announced quarterly).
@@ -105,7 +124,8 @@ def fetch_extra_daily(
     end_date: Optional[date] = None,
     instruments: Optional[Iterable[str]] = None,
 ) -> pd.DataFrame:
-    """Fetch daily extras (daily_basic / moneyflow / cyq_perf).
+    """Fetch daily extras (daily_basic / moneyflow / cyq_perf / margin /
+    limit events / dragon-tiger / block trades).
 
     Returns a frame with columns ``[instrument, date, *EXTRA_DAILY_COLUMNS]``
     where ``instrument`` is the tushare ``ts_code``. Any source table that
@@ -150,6 +170,56 @@ def fetch_extra_daily(
                         THEN (cost_95pct - cost_5pct) / weight_avg END AS cyq_width
             FROM cyq_perf
             WHERE 1=1 {where_sql}{key_sql}
+        """,
+        # Margin detail: express balances/flows relative to free-float cap so
+        # the factor is scale-free (rzye 元 vs circ_mv 万元 → *1e4). The base
+        # filters run inside a subquery so they scope to margin_detail alone.
+        "margin_detail": f"""
+            SELECT m.ts_code, m.trade_date,
+                   m.rzye / NULLIF(b.circ_mv * 10000, 0) AS mgn_rzye_ratio,
+                   (COALESCE(m.rzmre, 0) - COALESCE(m.rzche, 0)) AS mgn_netbuy,
+                   m.rqye / NULLIF(b.circ_mv * 10000, 0) AS mgn_short_ratio
+            FROM (
+                SELECT ts_code, trade_date, rzye, rzmre, rzche, rqye
+                FROM margin_detail
+                WHERE 1=1 {where_sql}{key_sql}
+            ) m
+            LEFT JOIN daily_basic b
+                   ON m.ts_code = b.ts_code AND m.trade_date = b.trade_date
+        """,
+        # Limit-up/down events: consecutive limit count, seal amount and
+        # intraday reopen count. ``limit`` is a MySQL keyword → backticks.
+        "limit_list_d": f"""
+            SELECT ts_code, trade_date,
+                   CASE WHEN `limit` = 'U' THEN limit_times END AS limit_times,
+                   fd_amount AS limit_fd_amount,
+                   open_times AS limit_open_times
+            FROM limit_list_d
+            WHERE 1=1 {where_sql}{key_sql}
+        """,
+        # Dragon-tiger institutional net buying; one stock can appear on
+        # several lists per day, aggregate to one row.
+        "top_inst": f"""
+            SELECT ts_code, trade_date, SUM(COALESCE(net_buy, 0)) AS inst_net_buy
+            FROM top_inst
+            WHERE 1=1 {where_sql}{key_sql}
+            GROUP BY ts_code, trade_date
+        """,
+        # Block trades: average premium vs same-day close and total traded
+        # amount (amount in 万元). Base filters scoped to block_trade via the
+        # subquery to avoid ambiguity in the join.
+        "block_trade": f"""
+            SELECT b.ts_code, b.trade_date,
+                   AVG(b.price / NULLIF(d.close, 0) - 1) AS bt_premium,
+                   SUM(b.amount) AS bt_amount
+            FROM (
+                SELECT ts_code, trade_date, price, amount
+                FROM block_trade
+                WHERE 1=1 {where_sql}{key_sql}
+            ) b
+            LEFT JOIN stock_daily d
+                   ON b.ts_code = d.ts_code AND b.trade_date = d.trade_date
+            GROUP BY b.ts_code, b.trade_date
         """,
     }
 

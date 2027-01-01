@@ -178,3 +178,99 @@ class TestFetchExtraDailyDegradation:
         monkeypatch.setattr(pd, "read_sql", fake_read_sql)
         result = fetch_financial_pit()
         assert list(result.columns) == ["instrument", "date", *FINANCIAL_COLUMNS]
+
+
+class TestNewExtraSources:
+    """Margin / limit events / dragon-tiger / block trades (2027-01 additions)."""
+
+    def test_extra_daily_columns_include_new_sources(self):
+        new_cols = {
+            "mgn_rzye_ratio",
+            "mgn_netbuy",
+            "mgn_short_ratio",
+            "limit_times",
+            "limit_fd_amount",
+            "limit_open_times",
+            "inst_net_buy",
+            "bt_premium",
+            "bt_amount",
+        }
+        assert new_cols.issubset(set(EXTRA_DAILY_COLUMNS))
+        # vwap is excluded from EXTRA_DAILY_COLUMNS (computed from prices).
+        assert "vwap" not in EXTRA_DAILY_COLUMNS
+
+    def test_new_queries_present_and_scoped(self):
+        from app.infrastructure.qlib import extra_features as ef
+        import inspect
+
+        src = inspect.getsource(ef.fetch_extra_daily)
+        for table in ("margin_detail", "limit_list_d", "top_inst", "block_trade"):
+            assert table in src, f"missing query for {table}"
+        # ``limit`` is a MySQL keyword and must be backtick-quoted.
+        assert "`limit`" in src
+        # Multi-table joins must scope the shared where filters via subqueries
+        # to avoid ambiguous column errors.
+        assert "SELECT ts_code, trade_date, rzye" in src
+
+    def test_fetch_merges_new_sources_and_fills_nan(self, monkeypatch):
+        from app.infrastructure.qlib import extra_features as ef
+
+        class _Ctx:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *exc):
+                return False
+
+        frames = {
+            "daily_basic": pd.DataFrame(
+                {
+                    "ts_code": ["000001.SZ"],
+                    "trade_date": ["2026-01-05"],
+                    "b_pe_ttm": [8.1],
+                }
+            ),
+            "margin_detail": pd.DataFrame(
+                {
+                    "ts_code": ["000001.SZ"],
+                    "trade_date": ["2026-01-05"],
+                    "mgn_rzye_ratio": [0.03],
+                    "mgn_netbuy": [1.2e6],
+                    "mgn_short_ratio": [0.002],
+                }
+            ),
+            "block_trade": pd.DataFrame(
+                {
+                    "ts_code": ["000001.SZ"],
+                    "trade_date": ["2026-01-05"],
+                    "bt_premium": [-0.15],
+                    "bt_amount": [900.0],
+                }
+            ),
+            # limit_list_d / top_inst fail → degrade to NaN columns.
+            "limit_list_d": None,
+            "top_inst": None,
+        }
+
+        # Most specific table names first: JOIN clauses in the margin/block
+        # queries mention other table names (daily_basic / stock_daily).
+        match_order = ("margin_detail", "block_trade", "limit_list_d", "top_inst", "daily_basic", "moneyflow", "cyq_perf")
+
+        def fake_read_sql(sql, conn, params=None):
+            for table in match_order:
+                if table in str(sql):
+                    frame = frames[table]
+                    if frame is None:
+                        raise RuntimeError("table missing")
+                    return frame
+            raise AssertionError(f"unexpected query: {str(sql)[:120]}")
+
+        monkeypatch.setattr(ef, "connection", lambda db: _Ctx())
+        monkeypatch.setattr(pd, "read_sql", fake_read_sql)
+        result = fetch_extra_daily()
+        assert len(result) == 1
+        assert result.loc[0, "mgn_rzye_ratio"] == pytest.approx(0.03)
+        assert result.loc[0, "bt_premium"] == pytest.approx(-0.15)
+        # Failed sources degrade to NaN, not errors.
+        assert result["limit_times"].isna().all()
+        assert result["inst_net_buy"].isna().all()
