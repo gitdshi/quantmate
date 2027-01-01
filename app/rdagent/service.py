@@ -21,6 +21,14 @@ from pathlib import Path
 import pandas as pd
 from flask import Flask, jsonify, request
 
+from app.infrastructure.qlib.extra_columns import (
+    ALL_EXTRA_COLUMNS,
+    EVENT_PIT_COLUMNS,
+    EXTRA_DAILY_COLUMNS,
+    FINANCIAL_COLUMNS,
+    SPARSE_PIT_COLUMNS,
+)
+
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("rdagent-sidecar")
@@ -48,6 +56,60 @@ _SEEDED_FACTOR_COLUMNS = {
     "$close": [10.2, 11.3, 10.9, 11.7],
     "$volume": [1_000_000, 1_050_000, 980_000, 1_120_000],
     "$vwap": [10.1, 11.25, 10.85, 11.6],
+}
+# Plausible synthetic magnitudes for the extended schema columns (semantics
+# documented in app/infrastructure/qlib/extra_columns.py). Values are varied
+# slightly per row so rolling/window computations in generated factor code
+# behave realistically during CoSTEER evaluation.
+_SEED_EXTRA_BASE: dict[str, float] = {
+    # daily_basic — valuation / liquidity
+    "b_turnover_rate": 1.8,
+    "b_turnover_rate_f": 2.4,
+    "b_volume_ratio": 1.15,
+    "b_pe_ttm": 24.0,
+    "b_pb": 2.8,
+    "b_total_mv": 8.5e9,
+    "b_circ_mv": 6.2e9,
+    # moneyflow — order-size net inflows (元)
+    "mf_net": 3.2e6,
+    "mf_main_net": 2.1e6,
+    "mf_small_net": 1.1e6,
+    # cyq_perf — chip distribution
+    "cyq_winner_rate": 62.0,
+    "cyq_width": 18.0,
+    # margin_detail
+    "mgn_rzye_ratio": 0.021,
+    "mgn_netbuy": 4.5e5,
+    "mgn_short_ratio": 0.004,
+    # bak_daily
+    "bk_buy_ratio": 0.55,
+    "bk_swing": 3.2,
+    "bk_vol_ratio": 1.1,
+    # moneyflow_dc
+    "dc_net_rate": 4.5,
+    # financial PIT (quarterly, forward-filled between announcements)
+    "fi_roe": 11.5,
+    "fi_roa": 5.2,
+    "fi_gm": 32.0,
+    "fi_cr": 1.8,
+    "fi_d2a": 45.0,
+    "fi_np_yoy": 12.5,
+    "fi_or_yoy": 9.8,
+    # sparse event columns (NaN except on event days)
+    "limit_times": 1.0,
+    "limit_fd_amount": 8500.0,
+    "limit_open_times": 1.0,
+    "inst_net_buy": -1.2e6,
+    "bt_premium": -0.03,
+    "bt_amount": 3200.0,
+    "hsgt_net_buy": 5600.0,
+    "hn_holder_num": 48500.0,
+    "hn_holder_chg": -2.3,
+    "pl_pledge_ratio": 8.5,
+    "fc_np_growth": 35.0,
+    "ex_roe": 12.1,
+    "ex_eps": 0.85,
+    "ht_change_ratio": 0.12,
 }
 _SEEDED_FACTOR_README = """# Seeded Factor Data
 
@@ -163,10 +225,25 @@ def _build_seed_factor_frame(debug: bool) -> pd.DataFrame:
     )
 
     row_count = len(index)
-    data = {
+    data: dict[str, list[float]] = {
         column: values[:row_count]
         for column, values in _SEEDED_FACTOR_COLUMNS.items()
     }
+    # Deterministic per-row variation so rolling/window arithmetic in
+    # generated factor code sees non-constant inputs.
+    variation = [1.0, 1.03, 0.97, 1.05][:row_count]
+    for column in ALL_EXTRA_COLUMNS:
+        if column == "vwap":
+            # Already seeded as the $vwap price-volume column above.
+            continue
+        if column in SPARSE_PIT_COLUMNS:
+            # Event-driven columns are NaN except on the final row, mirroring
+            # the point-in-time attach semantics (absence == no event that
+            # day). Factor code must handle the NaN days.
+            data[column] = [float("nan")] * (row_count - 1) + [_SEED_EXTRA_BASE[column]]
+        else:
+            base = _SEED_EXTRA_BASE[column]
+            data[column] = [base * v for v in variation]
     return pd.DataFrame(data, index=index)
 
 
@@ -177,7 +254,28 @@ def _build_prompt_context(prompt_context: str) -> str:
 
 
 def _build_seeded_factor_readme() -> str:
-    return f"{_SEEDED_FACTOR_README.rstrip()}\n\n{_FACTOR_IMPLEMENTATION_GUIDANCE.strip()}\n"
+    schema_lines = "\n".join(
+        [
+            "## Available columns in daily_pv.h5",
+            "",
+            "Price-volume columns: `$open`, `$high`, `$low`, `$close`, `$volume`, `$vwap`.",
+            "",
+            "Extended daily columns (valuation, order flow, margin, chip distribution):",
+            ", ".join(f"`{c}`" for c in EXTRA_DAILY_COLUMNS),
+            "",
+            "Quarterly point-in-time fundamentals (forward-filled between announcements):",
+            ", ".join(f"`{c}`" for c in FINANCIAL_COLUMNS),
+            "",
+            "Sparse event columns (NaN unless an announcement/event day — factor code",
+            "must tolerate NaN days):",
+            ", ".join(f"`{c}`" for c in EVENT_PIT_COLUMNS),
+        ]
+    )
+    return (
+        f"{_SEEDED_FACTOR_README.rstrip()}\n\n"
+        f"{schema_lines}\n\n"
+        f"{_FACTOR_IMPLEMENTATION_GUIDANCE.strip()}\n"
+    )
 
 
 def _build_sitecustomize_content() -> str:

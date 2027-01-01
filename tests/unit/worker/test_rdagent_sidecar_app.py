@@ -215,6 +215,36 @@ def test_build_seed_factor_frame_shapes():
     assert debug_df.index.get_level_values("instrument").nunique() == 1
 
 
+def test_build_seed_factor_frame_includes_extended_schema():
+    from app.infrastructure.qlib.extra_columns import (
+        ALL_EXTRA_COLUMNS,
+        EVENT_PIT_COLUMNS,
+        SPARSE_PIT_COLUMNS,
+    )
+
+    module = _load_sidecar_module()
+
+    for frame in (module._build_seed_factor_frame(False), module._build_seed_factor_frame(True)):
+        required = ["$open", "$high", "$low", "$close", "$volume", "$vwap", *ALL_EXTRA_COLUMNS]
+        missing = [c for c in required if c not in frame.columns and c != "vwap"]
+        assert missing == []
+        # Sparse event columns carry NaN except on the final row so generated
+        # factor code is exercised against the point-in-time semantics.
+        for column in SPARSE_PIT_COLUMNS:
+            values = frame[column]
+            assert values.iloc[:-1].isna().all()
+            assert pd.notna(values.iloc[-1])
+        # Non-sparse extras (vwap is seeded as $vwap) are finite on every row.
+        dense = [c for c in ALL_EXTRA_COLUMNS if c not in SPARSE_PIT_COLUMNS and c != "vwap"]
+        assert frame[dense].notna().all().all()
+
+    # README documents the extended schema for the LLM.
+    readme = module._build_seeded_factor_readme()
+    assert "Available columns in daily_pv.h5" in readme
+    for column in EVENT_PIT_COLUMNS:
+        assert f"`{column}`" in readme
+
+
 def test_seed_factor_prompt_data_creates_expected_assets(tmp_path, monkeypatch):
     module = _load_sidecar_module()
 
