@@ -48,6 +48,9 @@ _OLLAMA_CHAT_MODEL = "ollama/qwen2.5:0.5b"
 _OLLAMA_FAST_CHAT_MODEL = os.getenv("RDAGENT_OLLAMA_FAST_CHAT_MODEL", _OLLAMA_CHAT_MODEL)
 _OLLAMA_EMBEDDING_MODEL = "ollama/nomic-embed-text:latest"
 _TIMEOUT_PER_ITERATION_SECONDS = int(os.getenv("RDAGENT_TIMEOUT_PER_ITERATION_SECONDS", "1800"))
+# A FactorRDLoop iteration consumes 4 steps (direct_exp_gen, coding,
+# running, feedback); RD-Agent's --step-n counts steps, not loops.
+_RDAGENT_STEPS_PER_LOOP = 4
 _IDLE_TIMEOUT_SECONDS = int(os.getenv("RDAGENT_IDLE_TIMEOUT_SECONDS", "300"))
 _OLLAMA_IDLE_TIMEOUT_SECONDS = int(os.getenv("RDAGENT_OLLAMA_IDLE_TIMEOUT_SECONDS", "900"))
 # 60 business days gives 20d/60d rolling windows finite values during CoSTEER
@@ -242,7 +245,11 @@ def _build_rdagent_command(scenario: str, max_iterations: int) -> list[str]:
         "fin_model": "fin_model",
         "fin_quant": "fin_quant",
     }.get(scenario, "fin_factor")
-    return ["rdagent", command, "--step-n", str(max_iterations)]
+    # RD-Agent decrements --step-n once per *step*, not per loop. A full
+    # FactorRDLoop iteration runs 4 steps (direct_exp_gen, coding, running,
+    # feedback), so passing max_iterations directly terminates before the
+    # first loop completes its feedback step.
+    return ["rdagent", command, "--step-n", str(max_iterations * _RDAGENT_STEPS_PER_LOOP)]
 
 
 def _redact_sensitive_error_text(error_text: str | None) -> str | None:

@@ -20,7 +20,8 @@ def test_build_rdagent_command_uses_cli_hyphenated_step_flag():
 
     command = module._build_rdagent_command("fin_factor", 3)
 
-    assert command == ["rdagent", "fin_factor", "--step-n", "3"]
+    # One RD-Agent loop consumes 4 steps, so 3 iterations need 12 steps.
+    assert command == ["rdagent", "fin_factor", "--step-n", "12"]
 
 
 def test_build_rdagent_command_keeps_fin_quant_subcommand():
@@ -28,7 +29,7 @@ def test_build_rdagent_command_keeps_fin_quant_subcommand():
 
     command = module._build_rdagent_command("fin_quant", 2)
 
-    assert command == ["rdagent", "fin_quant", "--step-n", "2"]
+    assert command == ["rdagent", "fin_quant", "--step-n", "8"]
 
 
 def test_build_rdagent_command_falls_back_to_fin_factor():
@@ -36,7 +37,7 @@ def test_build_rdagent_command_falls_back_to_fin_factor():
 
     command = module._build_rdagent_command("unknown", 1)
 
-    assert command == ["rdagent", "fin_factor", "--step-n", "1"]
+    assert command == ["rdagent", "fin_factor", "--step-n", "4"]
 
 
 def test_redact_sensitive_error_text_masks_api_keys():
