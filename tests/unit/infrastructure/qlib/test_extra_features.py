@@ -610,6 +610,57 @@ class TestThirdBatchSources:
         # On/after the unlock date the pressure window is over.
         assert pd.Timestamp("2026-02-15") not in out.index
 
+    def test_fetch_event_flow_derives_bounds_for_unlock_without_dates(self, monkeypatch):
+        """Regression: default conversion passes start/end=None; share_float
+        used to be skipped entirely, zero-filling sf_unlock_* to 0 forever."""
+        from app.infrastructure.qlib import extra_features as ef
+
+        class _Ctx:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *exc):
+                return False
+
+        seen_sql: list[str] = []
+        unlock_params: dict = {}
+
+        def fake_read_sql(sql, conn, params=None):
+            text_sql = str(sql)
+            seen_sql.append(text_sql)
+            if "share_float" in text_sql:
+                unlock_params.update(params or {})
+                return pd.DataFrame(
+                    {
+                        "ts_code": ["600000.SH"],
+                        "d": [pd.Timestamp("2026-12-01").date()],
+                        "ann_date": [pd.Timestamp("2026-10-01").date()],
+                        "ratio": [1.5],
+                    }
+                )
+            return pd.DataFrame()
+
+        monkeypatch.setattr(ef, "connection", lambda db: _Ctx())
+        monkeypatch.setattr(pd, "read_sql", fake_read_sql)
+
+        grid = pd.DataFrame(
+            {
+                "instrument": ["600000.SH", "600000.SH"],
+                "date": pd.to_datetime(["2026-11-30", "2026-12-01"]),
+            }
+        )
+        out = ef._fetch_event_flow(None, None, None, grid)
+
+        # share_float query was issued with bounds derived from the price grid
+        assert any("share_float" in s for s in seen_sql)
+        assert unlock_params["start"] == pd.Timestamp("2026-11-30").date()
+        assert unlock_params["end"] == pd.Timestamp("2026-12-01").date()
+        # one day before unlock → pressure present on the trading day
+        row = out[out["date"] == pd.Timestamp("2026-11-30")]
+        assert len(row) == 1
+        assert row["sf_unlock_30d"].iloc[0] == pytest.approx(1.5)
+        assert row["sf_unlock_90d"].iloc[0] == pytest.approx(1.5)
+
     def test_fetch_extra_daily_merges_flow_and_zero_fills(self, monkeypatch):
         from datetime import date
 

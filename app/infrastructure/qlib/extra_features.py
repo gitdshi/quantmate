@@ -284,6 +284,15 @@ def _fetch_event_flow(
     """
     start = _as_date(start_date)
     end = _as_date(end_date)
+    # ``qlib-convert-data`` calls with no explicit range. Derive the bounds from
+    # the price grid so every sub-window (including share_float, which needs
+    # both bounds) is populated and we never scan the full event history.
+    if price_grid is not None and not price_grid.empty:
+        grid_dates = pd.to_datetime(price_grid["date"])
+        if start is None:
+            start = grid_dates.min().date()
+        if end is None:
+            end = grid_dates.max().date()
     inst_sql, _ = _in_clause(instruments)
     since = (start - timedelta(days=59)) if start else None
 
