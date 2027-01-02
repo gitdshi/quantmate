@@ -97,9 +97,7 @@ class TestAttachFinancialPit:
         return pd.DataFrame(
             {
                 "instrument": ["000001.SZ"] * 4 + ["600000.SH"],
-                "date": pd.to_datetime(
-                    ["2026-03-19", "2026-03-20", "2026-05-10", "2026-09-01", "2026-09-01"]
-                ),
+                "date": pd.to_datetime(["2026-03-19", "2026-03-20", "2026-05-10", "2026-09-01", "2026-09-01"]),
                 "close": [10.0, 10.1, 10.2, 10.3, 21.0],
             }
         )
@@ -274,7 +272,15 @@ class TestNewExtraSources:
 
         # Most specific table names first: JOIN clauses in the margin/block
         # queries mention other table names (daily_basic / stock_daily).
-        match_order = ("margin_detail", "block_trade", "limit_list_d", "top_inst", "daily_basic", "moneyflow", "cyq_perf")
+        match_order = (
+            "margin_detail",
+            "block_trade",
+            "limit_list_d",
+            "top_inst",
+            "daily_basic",
+            "moneyflow",
+            "cyq_perf",
+        )
 
         def fake_read_sql(sql, conn, params=None):
             for table in match_order:
@@ -428,3 +434,170 @@ class TestEventPit:
         for col in EVENT_PIT_COLUMNS:
             assert col in out.columns
             assert out[col].isna().all()
+
+
+class TestThirdBatchSources:
+    """Technical snapshot / limit ecology / event-flow / extra fundamentals."""
+
+    def test_columns_registered(self):
+        from app.infrastructure.qlib.extra_features import ALL_EXTRA_COLUMNS
+
+        daily = {
+            "tf_macd",
+            "tf_kdj_k",
+            "tf_rsi_6",
+            "tf_boll_pos",
+            "tf_atr_pct",
+            "tf_dmi_adx",
+            "kp_net_change",
+            "kp_seal_ratio",
+            "kp_lianban",
+            "kp_is_break",
+            "sv_count_60d",
+            "sv_specific_60d",
+            "rp_amount_60d",
+            "rp_count_60d",
+            "sf_unlock_30d",
+            "sf_unlock_90d",
+            "rc_count_60d",
+            "rc_rating_60d",
+            "rc_eps_60d",
+        }
+        financial = {
+            "fi_quick_ratio",
+            "fi_cash_ratio",
+            "fi_assets_turn",
+            "fi_ar_turn",
+            "fi_roe_waa",
+            "fi_npta",
+            "fi_roe_yoy",
+            "fi_eps",
+            "fi_profit_dedt",
+            "fi_undist_profit_ps",
+        }
+        from app.infrastructure.qlib.extra_columns import SPARSE_PIT_COLUMNS
+
+        assert daily.issubset(set(EXTRA_DAILY_COLUMNS))
+        assert financial.issubset(set(FINANCIAL_COLUMNS))
+        assert (daily | financial).issubset(set(ALL_EXTRA_COLUMNS))
+        assert {"kp_net_change", "kp_seal_ratio", "kp_lianban", "kp_is_break"}.issubset(set(SPARSE_PIT_COLUMNS))
+        # Flow averages stay NaN when uncovered; counts are zero-filled.
+        assert "sv_count_60d" not in set(SPARSE_PIT_COLUMNS)
+        assert "rc_rating_60d" not in set(SPARSE_PIT_COLUMNS)
+
+    def test_kpl_parsing(self):
+        from app.infrastructure.qlib.extra_features import _parse_lianban
+
+        assert _parse_lianban("首板") == 1.0
+        assert _parse_lianban("2连板") == 2.0
+        assert _parse_lianban("3天2板") == 2.0
+        assert _parse_lianban(None) != _parse_lianban(None)
+        assert _parse_lianban("") != _parse_lianban("")
+
+    def test_rating_score(self):
+        from app.infrastructure.qlib.extra_features import _rating_score
+
+        assert _rating_score("买入") == 5.0
+        assert _rating_score("增持") == 4.0
+        assert _rating_score("中性") == 3.0
+        assert _rating_score("减持") == 2.0
+        assert _rating_score("卖出") == 1.0
+        assert _rating_score("买入-A") == 5.0
+        assert _rating_score(None) != _rating_score(None)
+        assert _rating_score("无") != _rating_score("无")
+
+    def test_forward_window_sum_bounds(self):
+        from app.infrastructure.qlib.extra_features import _forward_window_agg
+
+        events = pd.DataFrame(
+            {
+                "instrument": ["000001.SZ"],
+                "date": pd.to_datetime(["2026-01-10"]),
+                "v": [2.0],
+            }
+        )
+        out = _forward_window_agg(events, {"v": "sum"}, 60)
+        assert len(out) == 60
+        assert out["date"].min() == pd.Timestamp("2026-01-10")
+        assert out["date"].max() == pd.Timestamp("2026-03-10")
+        assert (out["v"] == 2.0).all()
+
+    def test_unlock_pressure_forward_window_and_no_lookahead(self):
+        from app.infrastructure.qlib.extra_features import _unlock_pressure
+
+        events = pd.DataFrame(
+            {
+                "instrument": ["000001.SZ"],
+                "date": pd.to_datetime(["2026-02-15"]),
+                "ann_date": pd.to_datetime(["2025-12-01"]),
+                "ratio": [2.0],
+            }
+        )
+        out = _unlock_pressure(events).set_index("date")
+        # Before announcement: never present (no leak of the schedule).
+        assert pd.Timestamp("2025-11-25") not in out.index
+        assert pd.Timestamp("2025-12-01") in out.index
+        # 45 days before unlock: counted in 90d only.
+        assert out.loc[pd.Timestamp("2026-01-01"), "sf_unlock_90d"] == pytest.approx(2.0)
+        assert out.loc[pd.Timestamp("2026-01-01"), "sf_unlock_30d"] == pytest.approx(0.0)
+        # 10 days before unlock: in both windows.
+        assert out.loc[pd.Timestamp("2026-02-05"), "sf_unlock_30d"] == pytest.approx(2.0)
+        assert out.loc[pd.Timestamp("2026-02-05"), "sf_unlock_90d"] == pytest.approx(2.0)
+        # On/after the unlock date the pressure window is over.
+        assert pd.Timestamp("2026-02-15") not in out.index
+
+    def test_fetch_extra_daily_merges_flow_and_zero_fills(self, monkeypatch):
+        from datetime import date
+
+        from app.infrastructure.qlib import extra_features as ef
+
+        class _Ctx:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_read_sql(sql, conn, params=None):
+            sql_text = str(sql)
+            if "FROM daily_basic" in sql_text:
+                return pd.DataFrame(
+                    {
+                        "ts_code": ["000001.SZ"],
+                        "trade_date": ["2026-01-05"],
+                        "b_pe_ttm": [8.1],
+                    }
+                )
+            if "FROM stk_surv" in sql_text:
+                return pd.DataFrame(
+                    {
+                        "ts_code": ["000001.SZ"],
+                        "d": ["2026-01-05"],
+                        "sv_count_60d": [1],
+                        "sv_specific_60d": [1],
+                    }
+                )
+            if "FROM repurchase" in sql_text:
+                return pd.DataFrame()
+            if "FROM report_rc" in sql_text:
+                return pd.DataFrame()
+            if "FROM share_float" in sql_text:
+                return pd.DataFrame()
+            raise RuntimeError("table missing")
+
+        monkeypatch.setattr(ef, "connection", lambda db: _Ctx())
+        monkeypatch.setattr(pd, "read_sql", fake_read_sql)
+        result = fetch_extra_daily(date(2026, 1, 5), date(2026, 1, 6))
+        row = result[result["date"] == pd.Timestamp("2026-01-05")].iloc[0]
+        assert row["sv_count_60d"] == pytest.approx(1.0)
+        assert row["sv_specific_60d"] == pytest.approx(1.0)
+        # No event → count/sum flow columns are 0, averages stay NaN.
+        assert row["rp_count_60d"] == pytest.approx(0.0)
+        assert row["rp_amount_60d"] == pytest.approx(0.0)
+        assert row["sf_unlock_30d"] == pytest.approx(0.0)
+        assert row["rc_count_60d"] == pytest.approx(0.0)
+        assert row["rc_rating_60d"] != row["rc_rating_60d"]
+        assert row["rc_eps_60d"] != row["rc_eps_60d"]
+        # Unavailable sources degrade to NaN.
+        assert row["tf_macd"] != row["tf_macd"]
+        assert row["kp_lianban"] != row["kp_lianban"]

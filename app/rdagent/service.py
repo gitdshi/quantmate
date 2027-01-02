@@ -92,6 +92,31 @@ _SEED_EXTRA_BASE: dict[str, float] = {
     "bk_vol_ratio": 1.1,
     # moneyflow_dc
     "dc_net_rate": 4.5,
+    # stk_factor_pro technical indicators
+    "tf_macd": 0.05,
+    "tf_macd_dif": 0.12,
+    "tf_macd_dea": 0.10,
+    "tf_kdj_k": 55.0,
+    "tf_kdj_d": 50.0,
+    "tf_rsi_6": 55.0,
+    "tf_rsi_12": 52.0,
+    "tf_rsi_24": 50.0,
+    "tf_boll_pos": 0.6,
+    "tf_boll_width": 0.15,
+    "tf_cci": 20.0,
+    "tf_atr_pct": 0.03,
+    "tf_mfi": 55.0,
+    "tf_dmi_adx": 25.0,
+    # event-flow window features
+    "sv_count_60d": 2.0,
+    "sv_specific_60d": 1.0,
+    "rp_amount_60d": 2.5e8,
+    "rp_count_60d": 1.0,
+    "sf_unlock_30d": 1.5,
+    "sf_unlock_90d": 3.2,
+    "rc_count_60d": 6.0,
+    "rc_rating_60d": 4.1,
+    "rc_eps_60d": 1.2,
     # financial PIT (quarterly, forward-filled between announcements)
     "fi_roe": 11.5,
     "fi_roa": 5.2,
@@ -100,7 +125,21 @@ _SEED_EXTRA_BASE: dict[str, float] = {
     "fi_d2a": 45.0,
     "fi_np_yoy": 12.5,
     "fi_or_yoy": 9.8,
+    "fi_quick_ratio": 1.5,
+    "fi_cash_ratio": 0.8,
+    "fi_assets_turn": 0.6,
+    "fi_ar_turn": 5.0,
+    "fi_roe_waa": 11.2,
+    "fi_npta": 8.5,
+    "fi_roe_yoy": 3.5,
+    "fi_eps": 1.2,
+    "fi_profit_dedt": 1.2e8,
+    "fi_undist_profit_ps": 3.4,
     # sparse event columns (NaN except on event days)
+    "kp_net_change": 2.0e6,
+    "kp_seal_ratio": 0.02,
+    "kp_lianban": 2.0,
+    "kp_is_break": 0.0,
     "limit_times": 1.0,
     "limit_fd_amount": 8500.0,
     "limit_open_times": 1.0,
@@ -289,7 +328,8 @@ def _build_seeded_factor_readme() -> str:
             "",
             "Price-volume columns: `$open`, `$high`, `$low`, `$close`, `$volume`, `$vwap`.",
             "",
-            "Extended daily columns (valuation, order flow, margin, chip distribution):",
+            "Extended daily columns (valuation, order flow, margin, chip distribution,",
+            "technical indicators, limit-up ecology, event-flow windows):",
             ", ".join(f"`{c}`" for c in EXTRA_DAILY_COLUMNS),
             "",
             "Quarterly point-in-time fundamentals (forward-filled between announcements):",
@@ -300,11 +340,7 @@ def _build_seeded_factor_readme() -> str:
             ", ".join(f"`{c}`" for c in EVENT_PIT_COLUMNS),
         ]
     )
-    return (
-        f"{_SEEDED_FACTOR_README.rstrip()}\n\n"
-        f"{schema_lines}\n\n"
-        f"{_FACTOR_IMPLEMENTATION_GUIDANCE.strip()}\n"
-    )
+    return f"{_SEEDED_FACTOR_README.rstrip()}\n\n{schema_lines}\n\n{_FACTOR_IMPLEMENTATION_GUIDANCE.strip()}\n"
 
 
 def _build_sitecustomize_content() -> str:
@@ -523,9 +559,7 @@ def _build_rdagent_env(run_dir: Path, llm_model: str) -> dict[str, str]:
     env["BACKEND"] = env.get("BACKEND") or "rdagent.oai.backend.LiteLLMAPIBackend"
     env["FACTOR_CoSTEER_python_bin"] = env.get("FACTOR_CoSTEER_python_bin") or sys.executable
     env["FACTOR_CoSTEER_data_folder"] = env.get("FACTOR_CoSTEER_data_folder") or _FACTOR_DATA_DIR
-    env["FACTOR_CoSTEER_data_folder_debug"] = (
-        env.get("FACTOR_CoSTEER_data_folder_debug") or _FACTOR_DATA_DEBUG_DIR
-    )
+    env["FACTOR_CoSTEER_data_folder_debug"] = env.get("FACTOR_CoSTEER_data_folder_debug") or _FACTOR_DATA_DEBUG_DIR
 
     if not env.get("OPENAI_API_KEY") and env.get("OPENCODE_AI_API_KEY"):
         env["OPENAI_API_KEY"] = env["OPENCODE_AI_API_KEY"]
@@ -546,9 +580,7 @@ def _build_rdagent_env(run_dir: Path, llm_model: str) -> dict[str, str]:
         env["CHAT_OPENAI_BASE_URL"] = env.get("CHAT_OPENAI_BASE_URL") or openai_api_base
         env["EMBEDDING_OPENAI_BASE_URL"] = env.get("EMBEDDING_OPENAI_BASE_URL") or openai_api_base
         env["LITELLM_CHAT_OPENAI_BASE_URL"] = env.get("LITELLM_CHAT_OPENAI_BASE_URL") or openai_api_base
-        env["LITELLM_EMBEDDING_OPENAI_BASE_URL"] = (
-            env.get("LITELLM_EMBEDDING_OPENAI_BASE_URL") or openai_api_base
-        )
+        env["LITELLM_EMBEDDING_OPENAI_BASE_URL"] = env.get("LITELLM_EMBEDDING_OPENAI_BASE_URL") or openai_api_base
 
     if env.get("OLLAMA_API_BASE"):
         env["EMBEDDING_MODEL"] = env.get("EMBEDDING_MODEL") or env.get(
@@ -725,7 +757,9 @@ def mine():
                 _terminate_process(process)
             returncode, error_summary = 124, "Mining run timed out"
 
-        retryable_error = error_summary if _is_retryable_provider_error(error_summary) else _workspace_retryable_error_text(run_dir)
+        retryable_error = (
+            error_summary if _is_retryable_provider_error(error_summary) else _workspace_retryable_error_text(run_dir)
+        )
 
         retry_model = _resolve_retry_chat_model(env, retryable_error) if returncode != 0 else None
 
@@ -755,22 +789,26 @@ def mine():
 
         status = "cancelled" if returncode == -signal.SIGTERM else "completed" if returncode == 0 else "failed"
 
-        return jsonify({
-            "status": status,
-            "iterations": _parse_iterations(run_dir, max_iterations),
-            "discovered_factors": _parse_discovered_factors(run_dir),
-            "error": error_summary if returncode != 0 else None,
-        })
+        return jsonify(
+            {
+                "status": status,
+                "iterations": _parse_iterations(run_dir, max_iterations),
+                "discovered_factors": _parse_discovered_factors(run_dir),
+                "error": error_summary if returncode != 0 else None,
+            }
+        )
 
     except Exception as exc:
         logger.exception("Mining run %s failed: %s", run_id, exc)
-        return jsonify({
-            "status": "failed",
-            "error": _redact_sensitive_error_text(str(exc)),
-            "traceback": _redact_sensitive_error_text(traceback.format_exc()),
-            "iterations": [],
-            "discovered_factors": [],
-        })
+        return jsonify(
+            {
+                "status": "failed",
+                "error": _redact_sensitive_error_text(str(exc)),
+                "traceback": _redact_sensitive_error_text(traceback.format_exc()),
+                "iterations": [],
+                "discovered_factors": [],
+            }
+        )
     finally:
         _pop_running_process(run_id)
 

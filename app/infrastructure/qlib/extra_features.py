@@ -17,6 +17,12 @@ Extends the price-volume world (``stock_daily`` + ``adj_factor``) with:
 * ``stk_holdernumber`` / ``pledge_stat`` / ``forecast`` / ``express`` /
   ``stk_holdertrade`` — announced events, merged point-in-time via
   :func:`attach_event_pit`.
+* ``stk_factor_pro`` — pre-computed technical indicators (MACD / KDJ / RSI /
+  BOLL position / CCI / ATR / MFI / DMI ADX), qfq series.
+* ``kpl_list`` — limit-up / break-board ecology (连板数, 封单比例, 主力净额).
+* Event-flow features computed from ``stk_surv`` (institutional surveys),
+  ``repurchase``, ``share_float`` (unlock pressure) and ``report_rc``
+  (analyst coverage / ratings / EPS forecasts).
 
 All extras are *best effort*: any table that is missing or empty degrades to
 NaN columns instead of failing the pipeline. ``vwap`` is computed from
@@ -34,6 +40,7 @@ Consumers:
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, timedelta
 from typing import Iterable, Optional
 
@@ -44,11 +51,13 @@ from sqlalchemy import text
 from app.infrastructure.db.connections import connection
 from app.infrastructure.qlib.extra_columns import (  # noqa: F401
     ALL_EXTRA_COLUMNS,
+    EVENT_FLOW_COLUMNS,
     EVENT_PIT_COLUMNS,
     EXTRA_DAILY_COLUMNS,
     FINANCIAL_COLUMNS,
     FINANCIAL_FIELD_MAP,
     SPARSE_PIT_COLUMNS,
+    ZERO_FILL_FLOW_COLUMNS,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +94,323 @@ def _in_clause(instruments: Optional[Iterable[str]]) -> tuple[str, dict]:
     if not safe:
         return "", {}
     return f" AND ts_code IN ({safe})", {}
+
+
+_LIANBAN_RE = re.compile(r"(\d+)\s*板")
+
+# Analyst rating → numeric score (5 best .. 1 worst). Unknown/unrated → NaN.
+_RATING_SCORES: dict[str, float] = {
+    "买入": 5.0,
+    "强推": 5.0,
+    "强烈推荐": 5.0,
+    "强烈买入": 5.0,
+    "首选": 5.0,
+    "买入-A": 5.0,
+    "买入-B": 4.5,
+    "增持": 4.0,
+    "推荐": 4.0,
+    "优于大市": 4.0,
+    "跑赢行业": 4.0,
+    "跑赢大市": 4.0,
+    "买进": 4.0,
+    "谨慎推荐": 4.0,
+    "强于大市": 4.0,
+    "优于行业": 4.0,
+    "增持评级": 4.0,
+    "谨慎增持": 3.5,
+    "中性": 3.0,
+    "持有": 3.0,
+    "同步大市": 3.0,
+    "中性评级": 3.0,
+    "持有评级": 3.0,
+    "标配": 3.0,
+    "市场表现": 3.0,
+    "与大盘持平": 3.0,
+    "观望": 3.0,
+    "减持": 2.0,
+    "跑输行业": 2.0,
+    "弱于大市": 2.0,
+    "谨慎减持": 2.0,
+    "减持评级": 2.0,
+    "卖出": 1.0,
+    "回避": 1.0,
+}
+
+
+def _parse_lianban(status) -> float:
+    """Parse kpl_list ``status`` into a board count: 首板→1, 3天2板→2."""
+    if status is None:
+        return np.nan
+    text_value = str(status).strip()
+    if not text_value or text_value.lower() in ("none", "nan", "null"):
+        return np.nan
+    if "首板" in text_value:
+        return 1.0
+    match = _LIANBAN_RE.search(text_value)
+    if match:
+        return float(match.group(1))
+    match = re.search(r"(\d+)", text_value)
+    return float(match.group(1)) if match else np.nan
+
+
+def _rating_score(rating) -> float:
+    if rating is None:
+        return np.nan
+    text_value = str(rating).strip()
+    if not text_value or text_value.lower() in ("none", "nan", "null", "无"):
+        return np.nan
+    if text_value in _RATING_SCORES:
+        return _RATING_SCORES[text_value]
+    for key, value in (
+        ("强烈推荐", 5.0),
+        ("买入", 5.0),
+        ("增持", 4.0),
+        ("推荐", 4.0),
+        ("优于", 4.0),
+        ("跑赢", 4.0),
+        ("强于", 4.0),
+        ("中性", 3.0),
+        ("持有", 3.0),
+        ("减持", 2.0),
+        ("跑输", 2.0),
+        ("卖出", 1.0),
+    ):
+        if key in text_value:
+            return value
+    return np.nan
+
+
+def _forward_window_agg(events: pd.DataFrame, agg_map: dict[str, str], window_days: int) -> pd.DataFrame:
+    """Expand each event over ``[event_date, event_date + window_days)`` and aggregate."""
+    value_cols = list(agg_map)
+    if events.empty:
+        return pd.DataFrame(columns=["instrument", "date", *value_cols])
+    ev = events.sort_values("date").reset_index(drop=True)
+    n = len(ev)
+    codes, uniques = pd.factorize(ev["instrument"])
+    idx = np.repeat(np.arange(n), window_days)
+    offsets = np.tile(np.arange(window_days, dtype="int64"), n)
+    dates = ev["date"].to_numpy()[idx] + pd.to_timedelta(offsets, unit="D").to_numpy()
+    data: dict = {"code": codes[idx], "date": dates}
+    for col in value_cols:
+        data[col] = ev[col].to_numpy(dtype="float64")[idx]
+    frame = pd.DataFrame(data)
+    grouped = frame.groupby(["code", "date"], sort=False).agg(agg_map).reset_index()
+    grouped["instrument"] = uniques[grouped["code"].to_numpy()]
+    return grouped[["instrument", "date", *value_cols]]
+
+
+def _forward_window_analyst(events: pd.DataFrame, window_days: int) -> pd.DataFrame:
+    """Analyst coverage / mean rating / median EPS forecast over a forward window."""
+    columns = ["instrument", "date", "rc_count_60d", "rc_rating_60d", "rc_eps_60d"]
+    if events.empty:
+        return pd.DataFrame(columns=columns)
+    ev = events.sort_values("date").reset_index(drop=True)
+    n = len(ev)
+    codes, uniques = pd.factorize(ev["instrument"])
+    idx = np.repeat(np.arange(n), window_days)
+    offsets = np.tile(np.arange(window_days, dtype="int64"), n)
+    dates = ev["date"].to_numpy()[idx] + pd.to_timedelta(offsets, unit="D").to_numpy()
+    frame = pd.DataFrame(
+        {
+            "code": codes[idx],
+            "date": dates,
+            "rating": ev["rating"].to_numpy(dtype="float64")[idx],
+            "eps": ev["eps"].to_numpy(dtype="float64")[idx],
+        }
+    )
+    grouped = (
+        frame.groupby(["code", "date"], sort=False)
+        .agg(
+            rc_count_60d=("rating", "size"),
+            rc_rating_60d=("rating", "mean"),
+            rc_eps_60d=("eps", "median"),
+        )
+        .reset_index()
+    )
+    grouped["instrument"] = uniques[grouped["code"].to_numpy()]
+    return grouped[columns]
+
+
+def _unlock_pressure(events: pd.DataFrame) -> pd.DataFrame:
+    """Forward unlock-pressure sums: shares unlocking in the next 30/90 days.
+
+    Each unlock event contributes to the calendar days *before* ``float_date``
+    (offsets -90..-1) only from ``ann_date`` onward — the schedule is public
+    once announced, and never leaks before the announcement.
+    """
+    columns = ["instrument", "date", "sf_unlock_30d", "sf_unlock_90d"]
+    if events.empty:
+        return pd.DataFrame(columns=columns)
+    ev = events.dropna(subset=["date", "ann_date", "ratio"]).copy()
+    ev = ev[ev["date"] > ev["ann_date"]].sort_values("date").reset_index(drop=True)
+    if ev.empty:
+        return pd.DataFrame(columns=columns)
+    n = len(ev)
+    codes, uniques = pd.factorize(ev["instrument"])
+    window = 90
+    idx = np.repeat(np.arange(n), window)
+    offsets = np.tile(np.arange(-window, 0, dtype="int64"), n)
+    dates = ev["date"].to_numpy()[idx] + pd.to_timedelta(offsets, unit="D").to_numpy()
+    ann = ev["ann_date"].to_numpy()[idx]
+    ratio = ev["ratio"].to_numpy(dtype="float64")[idx]
+    valid = dates >= ann
+    frame = pd.DataFrame(
+        {
+            "code": codes[idx][valid],
+            "date": dates[valid],
+            "sf_unlock_30d": np.where(offsets[valid] >= -30, ratio[valid], 0.0),
+            "sf_unlock_90d": ratio[valid],
+        }
+    )
+    if frame.empty:
+        return pd.DataFrame(columns=columns)
+    grouped = frame.groupby(["code", "date"], sort=False).sum().reset_index()
+    grouped["instrument"] = uniques[grouped["code"].to_numpy()]
+    return grouped[columns]
+
+
+def _fetch_event_flow(
+    start_date: Optional[date],
+    end_date: Optional[date],
+    instruments: Optional[Iterable[str]],
+    price_grid: pd.DataFrame,
+) -> pd.DataFrame:
+    """Build dense event-flow columns (surveys / repurchase / unlock / analyst).
+
+    Windows are calendar-day windows. Rows only exist for stock-days that have
+    at least one event inside a window; the merge with daily extras zero-fills
+    count/sum columns (see ``ZERO_FILL_FLOW_COLUMNS``) and leaves averages NaN.
+    """
+    start = _as_date(start_date)
+    end = _as_date(end_date)
+    inst_sql, _ = _in_clause(instruments)
+    since = (start - timedelta(days=59)) if start else None
+
+    def _read(sql: str, params: dict) -> pd.DataFrame:
+        with connection("tushare") as conn:
+            return pd.read_sql(text(sql), conn, params=params)
+
+    frames: list[pd.DataFrame] = []
+
+    # 1) Institutional surveys (stk_surv) — 60-day attention window.
+    try:
+        where = ["surv_date IS NOT NULL"]
+        params: dict = {}
+        if since:
+            where.append("surv_date >= :since")
+            params["since"] = since
+        if end:
+            where.append("surv_date <= :end")
+            params["end"] = end
+        sql = f"""
+            SELECT ts_code, surv_date AS d,
+                   COUNT(*) AS sv_count_60d,
+                   SUM(CASE WHEN rece_mode LIKE '%特定对象%' THEN 1 ELSE 0 END) AS sv_specific_60d
+            FROM stk_surv
+            WHERE {" AND ".join(where)}{inst_sql}
+            GROUP BY ts_code, surv_date
+        """
+        ev = _read(sql, params)
+        if not ev.empty:
+            ev = ev.rename(columns={"ts_code": "instrument"})
+            ev["date"] = pd.to_datetime(ev["d"])
+            frames.append(_forward_window_agg(ev, {"sv_count_60d": "sum", "sv_specific_60d": "sum"}, 60))
+    except Exception as exc:
+        logger.warning("[event-flow] stk_surv unavailable: %s", exc)
+
+    # 2) Share repurchase (repurchase) — 60-day window. Tushare ``amount`` is
+    # the cumulative amount repurchased so far at each announcement, so summing
+    # snapshots double-counts; take the max snapshot for intensity and count
+    # announcements separately.
+    try:
+        where = ["ann_date IS NOT NULL"]
+        params = {}
+        if since:
+            where.append("ann_date >= :since")
+            params["since"] = since
+        if end:
+            where.append("ann_date <= :end")
+            params["end"] = end
+        sql = f"""
+            SELECT ts_code, ann_date AS d,
+                   MAX(COALESCE(amount, 0)) AS rp_amount_60d,
+                   COUNT(*) AS rp_count_60d
+            FROM repurchase
+            WHERE {" AND ".join(where)}{inst_sql}
+            GROUP BY ts_code, ann_date
+        """
+        ev = _read(sql, params)
+        if not ev.empty:
+            ev = ev.rename(columns={"ts_code": "instrument"})
+            ev["date"] = pd.to_datetime(ev["d"])
+            frames.append(_forward_window_agg(ev, {"rp_amount_60d": "max", "rp_count_60d": "sum"}, 60))
+    except Exception as exc:
+        logger.warning("[event-flow] repurchase unavailable: %s", exc)
+
+    # 3) Analyst reports (report_rc) — 60-day coverage / rating / EPS window.
+    try:
+        where = ["report_date IS NOT NULL"]
+        params = {}
+        if since:
+            where.append("report_date >= :since")
+            params["since"] = since
+        if end:
+            where.append("report_date <= :end")
+            params["end"] = end
+        sql = f"""
+            SELECT ts_code, report_date AS d, rating, eps
+            FROM report_rc
+            WHERE {" AND ".join(where)}{inst_sql}
+        """
+        ev = _read(sql, params)
+        if not ev.empty:
+            ev = ev.rename(columns={"ts_code": "instrument"})
+            ev["date"] = pd.to_datetime(ev["d"])
+            ev["rating"] = ev["rating"].map(_rating_score)
+            ev["eps"] = pd.to_numeric(ev["eps"], errors="coerce")
+            frames.append(_forward_window_analyst(ev, 60))
+    except Exception as exc:
+        logger.warning("[event-flow] report_rc unavailable: %s", exc)
+
+    # 4) Restricted-share unlock pressure (share_float) — forward 30/90 days.
+    try:
+        if start and end:
+            float_end = end + timedelta(days=90)
+            sql = f"""
+                SELECT ts_code, float_date AS d, ann_date, float_ratio AS ratio
+                FROM share_float
+                WHERE ann_date IS NOT NULL AND float_date IS NOT NULL
+                  AND ann_date <= :end
+                  AND float_date > :start
+                  AND float_date <= :float_end{inst_sql}
+            """
+            ev = _read(sql, {"start": start, "end": end, "float_end": float_end})
+            if not ev.empty:
+                ev = ev.rename(columns={"ts_code": "instrument"})
+                ev["date"] = pd.to_datetime(ev["d"])
+                ev["ann_date"] = pd.to_datetime(ev["ann_date"])
+                ev["ratio"] = pd.to_numeric(ev["ratio"], errors="coerce")
+                frames.append(_unlock_pressure(ev))
+    except Exception as exc:
+        logger.warning("[event-flow] share_float unavailable: %s", exc)
+
+    if not frames:
+        return pd.DataFrame(columns=["instrument", "date", *EVENT_FLOW_COLUMNS])
+
+    flow = frames[0]
+    for frame in frames[1:]:
+        flow = flow.merge(frame, on=["instrument", "date"], how="outer")
+
+    # Keep only real trading dates present in the daily price grid so the
+    # extras frame does not grow weekend/holiday rows.
+    if price_grid is not None and not price_grid.empty:
+        trade_dates = pd.Index(pd.to_datetime(price_grid["date"].unique()))
+        flow = flow[flow["date"].isin(trade_dates)].copy()
+    for col in EVENT_FLOW_COLUMNS:
+        if col not in flow.columns:
+            flow[col] = np.nan
+    return flow[["instrument", "date", *EVENT_FLOW_COLUMNS]].reset_index(drop=True)
 
 
 def fetch_extra_daily(
@@ -220,6 +546,41 @@ def fetch_extra_daily(
             FROM moneyflow_dc
             WHERE 1=1 {where_sql}{key_sql}
         """,
+        # Technical indicator snapshot (stk_factor_pro, all qfq-based).
+        # Bounded set of long-window oscillators/trends that complement the
+        # price-volume Alpha158 set.
+        "stk_factor_pro": f"""
+            SELECT ts_code, trade_date,
+                   macd_qfq AS tf_macd,
+                   macd_dif_qfq AS tf_macd_dif,
+                   macd_dea_qfq AS tf_macd_dea,
+                   kdj_k_qfq AS tf_kdj_k,
+                   kdj_d_qfq AS tf_kdj_d,
+                   rsi_qfq_6 AS tf_rsi_6,
+                   rsi_qfq_12 AS tf_rsi_12,
+                   rsi_qfq_24 AS tf_rsi_24,
+                   (close_qfq - boll_lower_qfq)
+                       / NULLIF(boll_upper_qfq - boll_lower_qfq, 0) AS tf_boll_pos,
+                   (boll_upper_qfq - boll_lower_qfq)
+                       / NULLIF(boll_mid_qfq, 0) AS tf_boll_width,
+                   cci_qfq AS tf_cci,
+                   atr_qfq / NULLIF(close_qfq, 0) AS tf_atr_pct,
+                   mfi_qfq AS tf_mfi,
+                   dmi_adx_qfq AS tf_dmi_adx
+            FROM stk_factor_pro
+            WHERE 1=1 {where_sql}{key_sql}
+        """,
+        # Limit-up / break-board ecology. ``status``/``tag`` are parsed in
+        # pandas (连板数, 炸板 flag).
+        "kpl_list": f"""
+            SELECT ts_code, trade_date,
+                   net_change AS kp_net_change,
+                   limit_order / NULLIF(free_float, 0) AS kp_seal_ratio,
+                   status AS _kp_status,
+                   tag AS _kp_tag
+            FROM kpl_list
+            WHERE 1=1 {where_sql}{key_sql}
+        """,
     }
 
     frames: list[pd.DataFrame] = []
@@ -235,6 +596,10 @@ def fetch_extra_daily(
         frame = frame.rename(columns={"ts_code": "instrument"})
         frame["date"] = pd.to_datetime(frame["trade_date"])
         frame = frame.drop(columns=["trade_date"])
+        if table == "kpl_list":
+            frame["kp_lianban"] = frame["_kp_status"].map(_parse_lianban)
+            frame["kp_is_break"] = frame["_kp_tag"].map(lambda tag: 1.0 if str(tag or "").strip() == "炸板" else 0.0)
+            frame = frame.drop(columns=["_kp_status", "_kp_tag"])
         frames.append(frame)
 
     if not frames:
@@ -243,6 +608,13 @@ def fetch_extra_daily(
     out = frames[0]
     for frame in frames[1:]:
         out = out.merge(frame, on=["instrument", "date"], how="outer")
+
+    flow = _fetch_event_flow(start_date, end_date, instruments, out)
+    if flow is not None and not flow.empty:
+        out = out.merge(flow, on=["instrument", "date"], how="outer")
+        for col in ZERO_FILL_FLOW_COLUMNS:
+            if col in out.columns:
+                out[col] = out[col].fillna(0.0)
 
     for col in EXTRA_DAILY_COLUMNS:
         if col not in out.columns:
