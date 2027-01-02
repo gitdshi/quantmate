@@ -181,6 +181,70 @@ class TestFetchExtraDailyDegradation:
         assert list(result.columns) == ["instrument", "date", *FINANCIAL_COLUMNS]
 
 
+class TestFetchFinancialPitMapping:
+    """Regression: raw tushare fina_indicator columns must be renamed to fi_*.
+
+    Without the rename ``attach_financial_pit`` found none of the canonical
+    columns and every ``fi_*`` feature silently stayed all-NaN.
+    """
+
+    def test_raw_columns_are_renamed_and_attach_carries_values(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from app.infrastructure.qlib import extra_features as ef
+
+        class _Ctx:
+            def __enter__(self):
+                return MagicMock()
+
+            def __exit__(self, *exc):
+                return False
+
+        raw = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ"],
+                "ann_date": ["20260420", "20260825"],
+                "roe": [11.0, 12.5],
+                "quick_ratio": [1.1, 1.2],
+                "roe_yoy": [-3.4, 4.5],
+                "eps": [0.48, 0.52],
+            }
+        )
+        captured = {}
+
+        def fake_read_sql(sql, conn, params=None):
+            captured["sql"] = str(sql)
+            return raw.copy()
+
+        monkeypatch.setattr(ef, "connection", lambda db: _Ctx())
+        monkeypatch.setattr(pd, "read_sql", fake_read_sql)
+
+        result = ef.fetch_financial_pit()
+
+        # SQL still reads the raw tushare columns
+        assert "quick_ratio" in captured["sql"]
+        # ...but the returned frame exposes the canonical fi_* schema
+        assert "roe" not in result.columns
+        assert set(FINANCIAL_COLUMNS).issubset(result.columns)
+        # Columns absent from the source (e.g. gross_margin) are still present
+        assert result["fi_gm"].isna().all()
+        assert result.loc[1, "fi_roe"] == pytest.approx(12.5)
+        assert result.loc[1, "fi_quick_ratio"] == pytest.approx(1.2)
+        assert result.loc[1, "fi_roe_yoy"] == pytest.approx(4.5)
+
+        daily = pd.DataFrame(
+            {
+                "instrument": ["000001.SZ"],
+                "date": pd.to_datetime(["2026-09-01"]),
+                "close": [10.0],
+            }
+        )
+        out = attach_financial_pit(daily, result)
+        assert out.loc[0, "fi_roe"] == pytest.approx(12.5)
+        assert out.loc[0, "fi_quick_ratio"] == pytest.approx(1.2)
+        assert out.loc[0, "fi_eps"] == pytest.approx(0.52)
+
+
 class TestNewExtraSources:
     """Margin / limit events / dragon-tiger / block trades (2027-01 additions)."""
 

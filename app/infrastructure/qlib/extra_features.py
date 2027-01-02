@@ -670,6 +670,13 @@ def fetch_financial_pit(
 
     frame = frame.rename(columns={"ts_code": "instrument", "ann_date": "date"})
     frame["date"] = pd.to_datetime(frame["date"])
+    # The SQL selects raw tushare column names (``roe``, ``quick_ratio``, ...);
+    # downstream ``attach_financial_pit`` expects the canonical ``fi_*`` names.
+    frame = frame.rename(columns=FINANCIAL_FIELD_MAP)
+    # Guarantee the full canonical schema even if the source omits a column.
+    for col in FINANCIAL_COLUMNS:
+        if col not in frame.columns:
+            frame[col] = np.nan
     return frame.sort_values(["instrument", "date"]).reset_index(drop=True)
 
 
