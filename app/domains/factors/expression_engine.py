@@ -229,12 +229,12 @@ def normalize_factor_expression(expression: str) -> str:
         compact,
     )
     compact = re.sub(
-        r"([A-Za-z]+)\(t\)",
+        r"([A-Za-z][A-Za-z0-9_]*)\(t\)",
         lambda match: "ret_1d" if match.group(1) == "R" else match.group(1).lower(),
         compact,
     )
     compact = re.sub(
-        r"([A-Za-z]+)_t",
+        r"\b([A-Za-z]+)_t\b",
         lambda match: match.group(1).lower(),
         compact,
     )

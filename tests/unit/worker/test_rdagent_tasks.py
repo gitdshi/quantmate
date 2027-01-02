@@ -675,6 +675,24 @@ class TestDiscoveredFactorExpressionNormalization:
 
         assert result == "(high - low) / (close)"
 
+    def test_normalize_extension_column_with_digits(self):
+        import app.worker.service.rdagent_tasks as mod
+
+        result = mod._normalize_discovered_factor_expression(
+            r"rsi_{6}(t) = tf\_rsi\_6(t)"
+        )
+
+        assert result == "tf_rsi_6"
+
+    def test_normalize_snake_case_columns_keep_infix_t(self):
+        import app.worker.service.rdagent_tasks as mod
+
+        for expr, expected in (
+            (r"turnover(t) = b\_turnover\_rate(t)", "b_turnover_rate"),
+            (r"pe\_ttm(t) = b\_pe\_ttm(t)", "b_pe_ttm"),
+        ):
+            assert mod._normalize_discovered_factor_expression(expr) == expected
+
 
 class TestResolveEvalInstruments:
 
