@@ -24,7 +24,7 @@ class TestRunRDAgentMiningTask:
     def test_successful_mining(self, mock_save_iter, mock_save_factor, mock_update_status,
                                 mock_get_fd, mock_build_eval_context, mock_eval_metrics, mock_sidecar):
         mock_fd = MagicMock()
-        mock_fd.build_prompt_context.return_value = "test prompt"
+        mock_fd.build_seed_prompt_context.return_value = "test prompt"
         mock_get_fd.return_value = mock_fd
         mock_build_eval_context.return_value = {"ohlcv": object(), "forward_returns": object()}
         mock_eval_metrics.return_value = {"ic_mean": 0.12, "icir": 0.34, "sharpe": 1.56}
@@ -72,7 +72,7 @@ class TestRunRDAgentMiningTask:
         mock_sidecar,
     ):
         mock_fd = MagicMock()
-        mock_fd.build_prompt_context.return_value = "test prompt"
+        mock_fd.build_seed_prompt_context.return_value = "test prompt"
         mock_get_fd.return_value = mock_fd
         mock_build_eval_context.return_value = {"ohlcv": object(), "forward_returns": object()}
         mock_eval_metrics.return_value = {"ic_mean": 0.12, "icir": 0.34, "sharpe": 1.56}
@@ -108,7 +108,7 @@ class TestRunRDAgentMiningTask:
     @patch("app.domains.factors.rdagent_service._update_run_status")
     def test_sidecar_failure(self, mock_update_status, mock_get_run_status, mock_get_fd, mock_sidecar):
         mock_fd = MagicMock()
-        mock_fd.build_prompt_context.return_value = "test prompt"
+        mock_fd.build_seed_prompt_context.return_value = "test prompt"
         mock_get_fd.return_value = mock_fd
         mock_get_run_status.return_value = "running"
 
@@ -138,7 +138,7 @@ class TestRunRDAgentMiningTask:
         mock_sidecar,
     ):
         mock_fd = MagicMock()
-        mock_fd.build_prompt_context.return_value = "test prompt"
+        mock_fd.build_seed_prompt_context.return_value = "test prompt"
         mock_get_fd.return_value = mock_fd
         mock_get_run_status.return_value = "running"
 
@@ -166,7 +166,7 @@ class TestRunRDAgentMiningTask:
         self, mock_update_status, mock_get_run_status, mock_get_fd, mock_sidecar
     ):
         mock_fd = MagicMock()
-        mock_fd.build_prompt_context.return_value = "test prompt"
+        mock_fd.build_seed_prompt_context.return_value = "test prompt"
         mock_get_fd.return_value = mock_fd
         mock_get_run_status.return_value = "cancelled"
 
@@ -190,7 +190,7 @@ class TestRunRDAgentMiningTask:
     @patch("app.domains.factors.rdagent_service._update_run_status")
     def test_exception_handling(self, mock_update_status, mock_get_fd, mock_sidecar):
         mock_fd = MagicMock()
-        mock_fd.build_prompt_context.side_effect = Exception("feature descriptor error")
+        mock_fd.build_seed_prompt_context.side_effect = Exception("feature descriptor error")
         mock_get_fd.return_value = mock_fd
 
         result = run_rdagent_mining_task(
@@ -210,7 +210,7 @@ class TestRunRDAgentMiningTask:
     def test_no_iterations_or_factors(self, mock_save_iter, mock_save_factor,
                                       mock_update_status, mock_get_fd, mock_sidecar):
         mock_fd = MagicMock()
-        mock_fd.build_prompt_context.return_value = "test"
+        mock_fd.build_seed_prompt_context.return_value = "test"
         mock_get_fd.return_value = mock_fd
 
         mock_sidecar.return_value = {
@@ -826,7 +826,7 @@ class TestExceptionHandlerUpdateFails:
     def test_double_exception(self, mock_get_fd, mock_sidecar):
         """When the outer except tries to update run status and that also fails."""
         mock_fd = MagicMock()
-        mock_fd.build_prompt_context.side_effect = RuntimeError("boom")
+        mock_fd.build_seed_prompt_context.side_effect = RuntimeError("boom")
         mock_get_fd.return_value = mock_fd
 
         # First call (set to running) succeeds; second call (set to failed) raises

@@ -6,6 +6,12 @@ from app.domains.factors.feature_descriptor import (
     _PROMPT_CONTEXT_FIELD_SAMPLE_LIMIT,
     build_feature_descriptor,
     build_prompt_context,
+    build_seed_prompt_context,
+)
+from app.infrastructure.qlib.extra_columns import (
+    EVENT_PIT_COLUMNS,
+    EXTRA_DAILY_COLUMNS,
+    FINANCIAL_COLUMNS,
 )
 
 
@@ -179,3 +185,51 @@ class TestCategoryDescriptions:
         for cat, desc in _CATEGORY_DESCRIPTIONS.items():
             assert isinstance(desc, str), f"{cat} description is not a string"
             assert len(desc) > 5, f"{cat} description is too short"
+
+
+class TestBuildSeedPromptContext:
+    """The LLM prompt must describe the real daily_pv.h5 seed columns."""
+
+    def test_covers_every_seed_column_once(self):
+        ctx = build_seed_prompt_context()
+        seed_columns = [
+            "$open", "$high", "$low", "$close", "$volume", "$vwap",
+            *EXTRA_DAILY_COLUMNS,
+            *FINANCIAL_COLUMNS,
+            *EVENT_PIT_COLUMNS,
+        ]
+        # 6 price-volume + 77 extended daily (batches 1-3) + 17 fundamentals + 7 event PIT
+        assert len(seed_columns) == 83
+        listed = [
+            col.strip()
+            for line in ctx.splitlines()
+            if line.strip().startswith("Columns: ")
+            for col in line.strip()[len("Columns: "):].split(",")
+        ]
+        assert len(listed) == len(set(listed)) == 83
+        assert sorted(listed) == sorted(seed_columns)
+        assert "83 numeric columns" in ctx
+
+    def test_lists_new_batch_fields_in_groups(self):
+        ctx = build_seed_prompt_context()
+        for field in (
+            "tf_macd",
+            "tf_atr_pct",
+            "kp_lianban",
+            "sv_count_60d",
+            "rp_amount_60d",
+            "sf_unlock_90d",
+            "rc_rating_60d",
+            "fi_quick_ratio",
+            "fi_profit_dedt",
+        ):
+            assert field in ctx
+        assert "Technical indicators (stk_factor_pro, qfq)" in ctx
+        assert "Event-flow windows" in ctx
+        assert "Point-in-time fundamentals" in ctx
+
+    def test_does_not_advertise_absent_catalog_fields(self):
+        ctx = build_seed_prompt_context()
+        # Fields from the 840-field catalog that are NOT in the seed frame.
+        for absent in ("dividend", "roic", "12m"):
+            assert f" {absent}," not in ctx and f"\n  Columns: {absent}" not in ctx

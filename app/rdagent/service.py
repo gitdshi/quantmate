@@ -221,8 +221,9 @@ Implementation requirements for generated factor code:
 - Write the final factor dataframe with DataFrame.to_hdf('result.h5', key='data', mode='w').
 - The output must be a pandas DataFrame indexed by a MultiIndex named ('datetime', 'instrument').
 - The output must contain exactly one factor column whose name matches the factor_name.
-- For volume_ratio_20d, compute current day's volume divided by the 20-day rolling mean of volume,
-  including the current row in the rolling window.
+- Prefer the extended columns listed in the data description (technical indicators, event-flow
+  windows, point-in-time fundamentals) instead of recomputing them from prices; handle NaN inputs
+  explicitly (e.g. fillna(0) for count-like fields) so the factor is not all-NaN.
 """
 _SENSITIVE_ERROR_PATTERNS = (
     re.compile(r"(?i)(authorization['\"]?\s*[:=]\s*['\"]?bearer\s+)([^'\"\s,]+)"),

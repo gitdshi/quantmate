@@ -108,7 +108,7 @@ def run_rdagent_mining_task(
 
         # Build feature context for the sidecar
         fd = _get_feature_descriptor()
-        prompt_context = fd.build_prompt_context()
+        prompt_context = fd.build_seed_prompt_context()
 
         # Call sidecar
         result = _call_sidecar_mining(

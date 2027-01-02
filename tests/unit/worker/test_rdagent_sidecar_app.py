@@ -384,7 +384,7 @@ def test_build_prompt_context_appends_factor_io_guidance():
 
     assert "Existing prompt context" in prompt
     assert "Use pandas only for HDF5 IO" in prompt
-    assert "volume_ratio_20d" in prompt
+    assert "all-NaN" in prompt
 
 
 def test_cancel_endpoint_terminates_running_process(monkeypatch):
