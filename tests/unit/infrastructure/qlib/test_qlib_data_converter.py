@@ -168,3 +168,49 @@ class TestConvertToQlibFormat:
                 result = convert_to_qlib_format()
 
             assert result["status"] in ("completed", "empty")
+
+
+class TestFetchUniverseData:
+    def test_null_list_status_is_treated_as_listed(self, monkeypatch):
+        """Regression: stock_basic.list_status is NULL for most rows in the
+        synced table, so WHERE list_status='L' collapsed ``all`` to a handful of
+        tickers. Unknown status must count as listed."""
+        from datetime import date
+
+        from app.infrastructure.qlib import data_converter as dc
+
+        captured = {}
+
+        class _Result:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def fetchall(self):
+                return self._rows
+
+        class _Conn:
+            def execute(self, stmt, params=None):
+                sql = str(stmt)
+                if "stock_basic" in sql:
+                    captured["basic_sql"] = sql
+                    return _Result([("000001.SZ", date(1991, 4, 3), None)])
+                if "index_weight" in sql:
+                    if (params or {}).get("code") == "000300.SH":
+                        return _Result([("000001.SZ", date(2020, 1, 1), date(2026, 1, 1))])
+                    return _Result([])
+                raise AssertionError(sql)
+
+        class _Ctx:
+            def __enter__(self):
+                return _Conn()
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(dc, "connection", lambda db: _Ctx())
+        result = dc._fetch_universe_data()
+
+        assert "COALESCE(list_status, 'L') = 'L'" in captured["basic_sql"]
+        assert result["all"] == [("SZ000001", "1991-04-03", "2099-12-31")]
+        assert result["csi300"] == [("SZ000001", "2020-01-01", "2026-01-01")]
+        assert result["csi500"] == []

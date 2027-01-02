@@ -101,7 +101,11 @@ def _fetch_universe_data() -> Dict[str, List[Tuple[str, str, str]]]:
                 rows = conn.execute(
                     text(
                         "SELECT ts_code, list_date, delist_date "
-                        "FROM stock_basic WHERE list_status = 'L'"
+                        "FROM stock_basic "
+                        # The synced stock_basic often leaves list_status NULL;
+                        # treat unknown as listed so ``all`` is not silently
+                        # reduced to a handful of tickers.
+                        "WHERE COALESCE(list_status, 'L') = 'L'"
                     )
                 ).fetchall()
                 universes["all"] = [
